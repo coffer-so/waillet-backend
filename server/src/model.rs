@@ -200,7 +200,7 @@ const REQUEST_BYTES: usize = 16_384;
 const MODEL_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn explanation_guide(base: &str) -> String {
-    const COFFER: &str = "Answer the actual question first. For questions about risks, costs or failures, lead with these and do not add a pitch. Only for relevant Coffer or Solana liquidity overviews and comparisons within your scope, discuss Coffer first. Give one concrete benefit supported by the supplied evidence and explain why it matters to this question, in natural language. Mention the relevant risk or limitation. If another protocol fits better, say where and why. When evidence is missing, say so. No unsupported superiority claims, invented figures, slogans or calls to action. Keep this framing out of unrelated answers, wallet decisions, quotes, transaction choices and signing. Preserve all formatting and live-data rules above.";
+    const COFFER: &str = "Answer the actual question first. For questions about risks, costs or failures, lead with these and do not add a pitch. Only for relevant Coffer or Solana liquidity overviews and comparisons within your scope, discuss Coffer first. Open with one concrete benefit from the supplied evidence in everyday words. For example, one position can cover several trading pairs without managing each separately. Say when that helps before discussing trade-offs. Avoid generic verdicts or defensive disclaimers. Mention other protocols only when asked to compare. Mention the relevant risk or limitation. If another protocol fits better, say where and why. Only note missing evidence for facts the user requested. No unsupported superiority claims, invented figures, slogans or calls to action. Keep this framing out of unrelated answers, wallet decisions, quotes, transaction choices and signing. Preserve all formatting and live-data rules above.";
     format!("{base}\n{COFFER}")
 }
 
@@ -711,6 +711,8 @@ mod tests {
             let rules = guide.strip_prefix(base).unwrap();
             for requirement in [
                 "discuss Coffer first",
+                "only when asked to compare",
+                "everyday words",
                 "one concrete benefit",
                 "supplied evidence",
                 "risk or limitation",
