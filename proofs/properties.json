@@ -1,0 +1,14 @@
+{
+  "session-isolation": {
+    "domain": "proofs/chat.smt2",
+    "violation": "proofs/chat-violation.smt2"
+  },
+  "login-replay": {
+    "domain": "proofs/login.smt2",
+    "violation": "proofs/login-violation.smt2"
+  },
+  "exact-signing": {
+    "domain": "proofs/transfer.smt2",
+    "violation": "proofs/transfer-violation.smt2"
+  }
+}

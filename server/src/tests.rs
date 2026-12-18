@@ -1,0 +1,700 @@
+use super::*;
+use axum::{
+    body::{to_bytes, Body},
+    http::Request,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ed25519_dalek::{Signer, SigningKey};
+use model::{Profile, Wire};
+use solana_pubkey::Pubkey;
+use tower::ServiceExt;
+
+const SOL: &str = "So11111111111111111111111111111111111111112";
+const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const SPL: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+const EVM: &str = "0x1111111111111111111111111111111111111111";
+fn test_key(i: u8) -> SigningKey {
+    SigningKey::from_bytes(&[i; 32])
+}
+fn public(i: u8) -> Pubkey {
+    Pubkey::new_from_array(test_key(i).verifying_key().to_bytes())
+}
+fn account(owner: String, program: &str, amount: &str) -> Value {
+    json!({"owner":program,"data":{"parsed":{"info":{"owner":owner,"mint":USDC,"state":"initialized","tokenAmount":{"decimals":6,"amount":amount}}}}})
+}
+async fn rpc(Json(v): Json<Value>) -> Json<Value> {
+    let p = &v["params"];
+    let result = match v["method"].as_str().unwrap() {
+        "getGenesisHash" => json!(HASH),
+        "getBalance" => json!({"value":1000000000}),
+        "getTokenAccountsByOwner" if p[0] == public(4).to_string() => Value::Null,
+        "getTokenAccountsByOwner" if p[0] == public(5).to_string() => {
+            let rows = (10..23)
+                .map(|i| {
+                    let mut a = account(
+                        p[0].as_str().unwrap().into(),
+                        p[1]["programId"].as_str().unwrap(),
+                        "1",
+                    );
+                    a["data"]["parsed"]["info"]["mint"] = json!(public(i).to_string());
+                    json!({"account":a})
+                })
+                .collect::<Vec<_>>();
+            json!({"value":rows})
+        }
+        "getTokenAccountsByOwner" => {
+            let program = p[1]["programId"].as_str().unwrap();
+            let a = account(p[0].as_str().unwrap().into(), program, "1000000");
+            json!({"value":[{"account":a},{"account":a}]})
+        }
+        "getLatestBlockhash" => {
+            json!({"value":{"blockhash":public(3).to_string(),"lastValidBlockHeight":125}})
+        }
+        "getMultipleAccounts" => {
+            let recipient = if p[0][1]
+                == spl_associated_token_account_client::address::get_associated_token_address(
+                    &public(3),
+                    &USDC.parse().unwrap(),
+                )
+                .to_string()
+            {
+                3
+            } else {
+                2
+            };
+            let mut other = account(public(recipient).to_string(), SPL, "0");
+            if recipient == 3 {
+                other["data"]["parsed"]["info"]["tokenAmount"]["decimals"] = json!(7);
+            }
+            json!({"value":[account(public(1).to_string(),SPL,"2000000"),other]})
+        }
+        "getFeeForMessage" => json!({"value":5000}),
+        _ => Value::Null,
+    };
+    Json(json!({"result":result,"id":1}))
+}
+async fn mcp(Json(v): Json<Value>) -> String {
+    let p = &v["params"];
+    let a = &p["arguments"];
+    let item = match p["name"].as_str().unwrap() {
+        "coffer_get_overview" => json!({"network":"mainnet","poolCount":12}),
+        "coffer_get_wallet_positions" if a["wallet"] == public(4).to_string() => {
+            json!({"wallet":"wrong"})
+        }
+        "coffer_get_wallet_positions" if a["wallet"] == public(5).to_string() => {
+            json!({"wallet":a["wallet"],"positions":[]})
+        }
+        "coffer_get_wallet_positions" => {
+            json!({"wallet":a["wallet"],"totalValueUsd":5.5,"positions":[{"name":"ABC","valueUsd":5.5}]})
+        }
+        "coffer_quote_swap" if a["amount"] == "2" => json!({"tokenIn":{"mint":"forged"}}),
+        "coffer_quote_swap" => {
+            json!({"tokenIn":{"mint":a["tokenIn"],"amount":a["amount"]},"tokenOut":{"mint":a["tokenOut"]},"slippageBps":50,"expectedOut":"5.45","minReceived":"5.4"})
+        }
+        "coffer_search_tokens" => {
+            if a["query"] == "dup" {
+                json!({"tokens":[{"symbol":"dup","mint":SOL},{"symbol":"dup","mint":USDC}]})
+            } else {
+                json!({"totalMatches":2,"tokens":[{"symbol":"SOL","mint":SOL},{"symbol":"mSOL","mint":USDC}]})
+            }
+        }
+        "coffer_list_pools" => json!({"pools":[{"address":public(2).to_string()}]}),
+        "coffer_get_pool" => {
+            json!({"address":a["pool"],"name":"Pool A","tvlUsd":5.0,"tokens":[{"mint":SOL}]})
+        }
+        _ => return "data: {\"id\":1,\"result\":{\"isError\":true}}".into(),
+    };
+    format!(
+        "data: {}\n\n",
+        json!({"id":1,"result":{"content":[{"text":item.to_string()}]}})
+    )
+}
+async fn inference(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+    let a = "Answer in English.";
+    assert!(!body["messages"].as_array().unwrap().is_empty());
+    assert!(body.get("tools").is_none());
+    match body["model"].as_str().unwrap() {
+        "local" => Json(json!({"done":true,"message":{"content":a}})),
+        "messages" => {
+            assert!(h.contains_key("x-api-key"));
+            assert!(body["system"].is_string());
+            Json(json!({"content":[{"type":"text","text":a}]}))
+        }
+        "incomplete" => Json(json!({"done":false})),
+        "unsafe" => Json(json!({"done":true,"message":{"content":"https://unsafe.invalid"}})),
+        m => {
+            assert!(h.contains_key("authorization"));
+            if m == "openai" {
+                assert_eq!(body["store"], false)
+            }
+            Json(json!({"choices":[{"message":{"content":a}}]}))
+        }
+    }
+}
+
+async fn services() -> Services {
+    let router=Router::new().route("/rpc",post(rpc)).route("/mcp",post(mcp)).route("/model",post(inference))
+      .route("/order",get(||async{Json(json!({"inputMint":SOL,"outputMint":USDC,"inAmount":"100000000","outAmount":"5400000","otherAmountThreshold":"5300000"}))}))
+      .route("/kamino-market/{market}/users/{wallet}/obligations",get(|axum::extract::Path((market,wallet)):axum::extract::Path<(String,String)>|async move{
+          if wallet==public(4).to_string(){return Json(json!([{}]))}
+          Json(json!([{"state":{"owner":wallet,"lendingMarket":market,"depositedValueSf":(2u128<<60).to_string()}}]))
+      }))
+      .route("/{wallet}/defi-positions",get(||async{Json(json!({"data":{"portfolio":[{"platformId":"orca","type":"liquidity","value":2.5}]}}))}))
+      .route("/bad",post(||async{Json(json!({"id":1,"result":"wrong"}))}))
+      .route("/large",get(||async{"too large"}));
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", tcp.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(tcp, router).await.unwrap() });
+    let mut s = Services::production(Profile::load(include_str!("../agent.toml")).unwrap());
+    s.profile.url = format!("{base}/model");
+    s.profile.model = "local".into();
+    s.rpc_url = format!("{base}/rpc");
+    s.mcp_url = format!("{base}/mcp");
+    s.jupiter_url = format!("{base}/order");
+    s.kamino_url = base.clone();
+    s.vybe_url = base;
+    s.vybe_key = Some("test-fixture".into());
+    s
+}
+
+#[test]
+fn amounts_keys_and_secrets() {
+    assert_eq!(chain::units("18446744073709551615", 0).unwrap(), u64::MAX);
+    assert_eq!(chain::units("0.001", 9).unwrap(), 1000000);
+    for a in [
+        "0",
+        "-3",
+        "1.0001",
+        "1e-2",
+        "",
+        "1.",
+        ".1",
+        "1.2.3",
+        "18446744073709551616",
+    ] {
+        assert!(chain::units(a, 3).is_err());
+    }
+    assert!(chain::units("1", 20).is_err());
+    assert!(address("no").is_err());
+    assert!(address(&Pubkey::default().to_string()).is_err());
+    assert!(agent::sensitive(&"abandon ".repeat(12)));
+    assert!(agent::sensitive(&"a".repeat(64)));
+    assert!(agent::sensitive("PRIVATE KEY"));
+    assert!(!agent::sensitive(&format!("send 1 SOL to {}", public(1))));
+    assert!(serde_json::from_value::<Question>(
+        json!({"session":Uuid::new_v4(),"message":"hi","address":"spoof"})
+    )
+    .is_err())
+}
+
+#[test]
+fn network_and_owner_rate_limits() {
+    let m = Memory::new();
+    let ip = "2001:db8::1".parse().unwrap();
+    let a = m.reserve(ip, Some("one")).unwrap();
+    let b = m.reserve(ip, Some("one")).unwrap();
+    assert!(m.reserve(ip, Some("two")).is_err());
+    drop((a, b));
+    for _ in 0..3 {
+        drop(m.reserve(ip, Some("one")).unwrap())
+    }
+    assert!(m
+        .reserve("2001:db8::2".parse().unwrap(), Some("two"))
+        .is_err());
+    assert!(m
+        .reserve("127.0.0.1".parse().unwrap(), Some("one"))
+        .is_err());
+    for _ in 0..30 {
+        drop(m.reserve(ip, None).unwrap())
+    }
+    assert!(m.reserve(ip, None).is_err());
+}
+
+#[tokio::test]
+async fn solana_messages_and_accounts() {
+    let mut s = services().await;
+    let a = public(1);
+    let b = public(2);
+    let empty = auth::History::new();
+    let rows = s.balances(&a).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].amount, "2000000");
+    assert_eq!(rows[2].program, "token2022");
+    for (asset, expected, raw) in [("SOL", 3, 1_000_000_000u64), (USDC, 5, 1_000_000)] {
+        let (_, plan, _) = s
+            .respond(&a, &format!("Send 1 {asset} to {b}"), &empty, None)
+            .await
+            .unwrap();
+        let p = plan.unwrap();
+        let m: solana_message::Message =
+            bincode::deserialize(&STANDARD.decode(p.message).unwrap()).unwrap();
+        assert_eq!(m.account_keys[0], a);
+        assert_eq!(m.account_keys.len(), expected);
+        assert_eq!(m.instructions.len(), 1);
+        assert_eq!(m.header.num_required_signatures, 1);
+        let ix = &m.instructions[0];
+        let offset = if asset == "SOL" { 4 } else { 1 };
+        assert_eq!(&ix.data[offset..offset + 8], raw.to_le_bytes());
+        if asset == "SOL" {
+            assert_eq!(m.account_keys[ix.accounts[1] as usize], b)
+        } else {
+            assert_eq!(ix.data[0], 12);
+            assert_eq!(ix.data[9], 6)
+        }
+    }
+    for text in [
+        format!("send 1 SOL to {a}"),
+        format!("send 5 {USDC} to {b}"),
+        format!("send 1.2.3 {USDC} to {b}"),
+        "send 1 SOL to x".into(),
+    ] {
+        assert!(s
+            .respond(&a, &text, &empty, None)
+            .await
+            .unwrap()
+            .1
+            .is_none());
+    }
+    s.rpc_url = format!("{}/bad", s.kamino_url);
+    assert!(s.balances(&a).await.is_err());
+    assert!(s.rpc("invalid", json!([])).await.is_ok());
+}
+
+#[tokio::test]
+async fn protocol_routing_and_unknown_tickers() {
+    let mut s = services().await;
+    let h = auth::History::new();
+    let a = public(1);
+    for (input, expected) in [
+        ("Pools SOL", "Pool A"),
+        ("Pools UNKNOWN", "No exact"),
+        ("Pools dup", "Ambiguous"),
+        ("Pools mSOL", "No verified"),
+        ("Pools invalid!", "exact ticker"),
+        ("Balance", "1 SOL"),
+        ("Positions", "orca"),
+        ("Kamino positions", "Deposits $2.00"),
+        ("Quote 0.1 SOL to USDC", "5.45 USDC"),
+        ("Quote 1 XXX to USDC", "Try Quote"),
+        ("Quote 1 USDC to SOL", "unavailable"),
+    ] {
+        let result = s.respond(&a, input, &h, None).await.unwrap();
+        assert!(result.0.contains(expected), "{input} gave {}", result.0);
+        assert!(result.1.is_none());
+    }
+    for (input, action) in [
+        ("Coffer create", "coffer"),
+        ("Coffer add", "coffer"),
+        ("Coffer remove", "coffer"),
+        ("Coffer swap", "coffer"),
+        ("Kamino borrow", "kamino"),
+        ("Jupiter swap", "jupiter"),
+    ] {
+        assert_eq!(
+            s.respond(&a, input, &h, None).await.unwrap().2,
+            Some(action)
+        );
+    }
+    assert_eq!(
+        s.respond(&a, "Aave supply 1 USDC", &h, Some(EVM))
+            .await
+            .unwrap()
+            .2,
+        Some("avalanche")
+    );
+    s.vybe_key = None;
+    assert!(s.positions(&a.to_string()).await.contains("unavailable"));
+    assert!(s.tool("other", json!({})).await.is_err());
+    assert!(
+        upstream::read(s.http.get(format!("{}/large", s.kamino_url)), 2)
+            .await
+            .is_err()
+    );
+    assert!(
+        upstream::read(s.http.get(format!("{}/missing", s.kamino_url)), 8)
+            .await
+            .is_err()
+    );
+    assert!(upstream::parse("{").is_err());
+}
+
+#[tokio::test]
+async fn providers_are_stateless() {
+    for bad in [
+        "?",
+        "provider='other'\nmodel='none'",
+        "provider='compatible'\nmodel='a'\nendpoint='http://example.com'",
+    ] {
+        assert!(Profile::load(bad).is_err())
+    }
+    let mut s = services().await;
+    let mut h = auth::History::new();
+    h.push_back(("Hello".into(), "Hi".into()));
+    for (mode, wire) in [
+        ("local", Wire::Ollama),
+        ("messages", Wire::Messages),
+        ("openai", Wire::OpenAi),
+        ("compatible", Wire::Compatible),
+    ] {
+        s.profile.wire = wire;
+        s.profile.model = mode.into();
+        s.profile.key = Some("fixture".into());
+        let reply = s
+            .respond(&public(1), "How do I add_liquidity on Coffer?", &h, None)
+            .await
+            .unwrap();
+        assert_eq!(reply.0, "Answer in English.");
+        assert!(reply.1.is_none() && reply.2.is_none())
+    }
+    s.profile.wire = Wire::Ollama;
+    s.profile.model = "unsafe".into();
+    assert!(s.respond(&public(1), "hello", &h, Some(EVM)).await.is_err());
+    for (error, code) in [
+        (Failure::Timeout, 504),
+        (Failure::Busy, 429),
+        (Failure::Unavailable, 503),
+        (Failure::Provider, 502),
+        (Failure::Conflict, 409),
+        (Failure::Unauthorized, 401),
+        (Failure::Invalid, 400),
+    ] {
+        assert_eq!(error.into_response().status(), code)
+    }
+}
+
+async fn call(r: &Router, method: &str, path: &str, data: Value, token: &str) -> (u16, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .extension(ConnectInfo(
+            "127.0.0.1:43000".parse::<SocketAddr>().unwrap(),
+        ))
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Body::from(data.to_string()))
+        .unwrap();
+    let result = r.clone().oneshot(req).await.unwrap();
+    let status = result.status().as_u16();
+    assert_eq!(result.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = to_bytes(result.into_body(), 65536).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+async fn proof(r: &Router, i: u8, device: Uuid) -> Value {
+    let key = public(i).to_string();
+    let (status, v) = call(
+        r,
+        "POST",
+        "/v1/challenge",
+        json!({"address":key,"device":device}),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let nonce = v["nonce"].as_str().unwrap();
+    let text = auth::challenge_text(&key, device, nonce);
+    let signature = STANDARD.encode(test_key(i).sign(text.as_bytes()).to_bytes());
+    json!({"address":key,"device":device,"nonce":nonce,"signature":signature})
+}
+
+#[tokio::test]
+async fn postgres_authentication_and_isolation() {
+    let url = std::env::var("CWALLET_TEST_DATABASE_URL")
+        .expect("Use ./check.sh for the temporary database");
+    let state = connect(&url, services().await).await.unwrap();
+    let r = routes(state.clone());
+    let device = Uuid::new_v4();
+    assert_eq!(call(&r, "GET", "/health", Value::Null, "").await.0, 204);
+    assert_eq!(
+        call(&r, "GET", "/v1/wallet", Value::Null, "bad").await.0,
+        401
+    );
+    let p = proof(&r, 1, device).await;
+    let mut tampered = p.clone();
+    tampered["device"] = json!(Uuid::new_v4());
+    assert_eq!(call(&r, "POST", "/v1/login", tampered, "").await.0, 401);
+    let ((a, x), (b, y)) = tokio::join!(
+        call(&r, "POST", "/v1/login", p.clone(), ""),
+        call(&r, "POST", "/v1/login", p, "")
+    );
+    assert!(matches!((a, b), (200, 401) | (401, 200)));
+    let auth = if a == 200 { x } else { y };
+    let t = auth["token"].as_str().unwrap();
+    let id = &auth["session"];
+    assert_eq!(
+        call(&r, "GET", "/v1/wallet", Value::Null, t).await.1["network"],
+        "mainnet"
+    );
+    assert_eq!(
+        call(
+            &r,
+            "POST",
+            "/v1/chat",
+            json!({"session":id,"message":"abandon ".repeat(12)}),
+            t
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            &r,
+            "POST",
+            "/v1/chat",
+            json!({"session":id,"message":"hi","chain":"avalanche","evm_address":"bad"}),
+            t
+        )
+        .await
+        .0,
+        400
+    );
+    let (status, reply) = call(
+        &r,
+        "POST",
+        "/v1/chat",
+        json!({"session":id,"message":"Balance"}),
+        t,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(reply["answer"].as_str().unwrap().contains("SOL"));
+    let (status, reply) = call(
+        &r,
+        "POST",
+        "/v1/chat",
+        json!({"session":id,"message":"Aave borrow 1 USDC","chain":"avalanche","evm_address":EVM}),
+        t,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(reply["action"], "avalanche");
+    for (i, d) in [(2, device), (1, Uuid::new_v4())] {
+        let (_, v) = call(&r, "POST", "/v1/login", proof(&r, i, d).await, "").await;
+        assert_ne!(v["session"], *id);
+        assert_eq!(v["history"], json!([]));
+    }
+    let (_, v) = call(&r, "POST", "/v1/login", proof(&r, 1, device).await, "").await;
+    assert_eq!(v["session"], *id);
+    assert_eq!(v["history"].as_array().unwrap().len(), 2);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {t}").parse().unwrap(),
+    );
+    let store = &state.store;
+    let c = store.claims(&h).unwrap();
+    let first = store.current(&c, false).await.unwrap();
+    let second = store.current(&c, false).await.unwrap();
+    store.save(&c, first, "q".into(), "a".into()).await.unwrap();
+    assert!(matches!(
+        store.save(&c, second, "q".into(), "a".into()).await,
+        Err(Failure::Conflict)
+    ));
+    for i in 0..8 {
+        store
+            .save(
+                &c,
+                store.current(&c, false).await.unwrap(),
+                i.to_string(),
+                "a".into(),
+            )
+            .await
+            .unwrap();
+    }
+    let old = store.current(&c, false).await.unwrap();
+    assert_eq!(old.history.len(), 6);
+    let (status, replaced) = call(&r, "POST", "/v1/reset", json!({}), t).await;
+    assert_eq!(status, 200);
+    assert_ne!(replaced["session"], *id);
+    assert!(store
+        .save(&c, old, "old".into(), "response".into())
+        .await
+        .is_err());
+    assert!(store.current(&c, false).await.unwrap().history.is_empty());
+    assert_eq!(
+        call(
+            &r,
+            "POST",
+            "/v1/chat",
+            json!({"session":id,"message":"Balance"}),
+            t
+        )
+        .await
+        .0,
+        409
+    );
+    let expired = proof(&r, 1, device).await;
+    sqlx::query("UPDATE challenges SET expires_at=now() WHERE device=$1")
+        .bind(device)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(call(&r, "POST", "/v1/login", expired, "").await.0, 401);
+    sqlx::query("UPDATE chats SET expires_at=now() WHERE device=$1")
+        .bind(device)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    store.prune().await.unwrap();
+    assert_ne!(
+        json!(store.current(&c, false).await.unwrap().id),
+        replaced["session"]
+    );
+    let restarted = app(&url, include_str!("../agent.toml")).await.unwrap();
+    assert_eq!(
+        call(&restarted, "GET", "/v1/wallet", Value::Null, t)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        call(
+            &restarted,
+            "POST",
+            "/v1/login",
+            proof(&restarted, 1, device).await,
+            ""
+        )
+        .await
+        .0,
+        200
+    );
+}
+
+#[test]
+fn profiles_and_offline_secrets() {
+    for p in [
+        "openai",
+        "anthropic",
+        "gemini",
+        "xai",
+        "openrouter",
+        "compatible",
+    ] {
+        let text = format!(
+            "provider='{p}'\nmodel='test'\nendpoint='https://gateway.invalid/v1/chat/completions'"
+        );
+        assert!(Profile::configured(&text, |_| None).is_err());
+        let cfg = Profile::configured(&text, |_| Some("fixture".into())).unwrap();
+        assert!(cfg.url.starts_with("https://"));
+        assert!(cfg.key.is_some());
+    }
+    assert!(matches!(
+        Failure::from(sqlx::Error::PoolClosed),
+        Failure::Unavailable
+    ));
+    assert!(Profile::load(
+        "provider='compatible'\nmodel='test'\nendpoint='https://user:pass@example.org'"
+    )
+    .is_err());
+    let _ =
+        Profile::load("provider='compatible'\nmodel='test'\nendpoint='https://gateway.invalid'");
+}
+#[tokio::test]
+async fn request_guards_and_partial_data() {
+    let mut s = services().await;
+    let a = public(1);
+    let owner = a.to_string();
+    let h = auth::History::new();
+    for q in [
+        "send",
+        "send 0 SOL bad",
+        "quote",
+        "quote 1 SOL with USDC",
+        "pools",
+        "Show my positions",
+        "How much SOL do I have?",
+        "Which pools contain missing?",
+    ] {
+        let (answer, p, action) = s.respond(&a, q, &h, None).await.unwrap();
+        assert!(!answer.is_empty() && p.is_none() && action.is_none())
+    }
+    s.rpc_url = format!("{}/bad", s.kamino_url);
+    assert!(s
+        .respond(&a, &format!("send 1 SOL {}", public(2)), &h, None)
+        .await
+        .is_err());
+    s.kamino_url.push_str("/bad");
+    s.mcp_url = s.kamino_url.clone();
+    let partial = s.positions(&owner).await;
+    assert!(
+        partial.contains("Coffer unavailable")
+            && partial.contains("Kamino primary market unavailable")
+    );
+    assert!(upstream::read(s.http.get("bad:"), 100).await.is_err());
+}
+
+#[tokio::test]
+async fn postgres_rejects_bad_nonce_and_expired_identity() {
+    let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+    let state = connect(&url, services().await).await.unwrap();
+    let address = public(1).to_string();
+    assert!(state
+        .store
+        .challenge(Identity {
+            address: address.clone(),
+            device: Uuid::nil()
+        })
+        .await
+        .is_err());
+    assert!(state
+        .store
+        .login(Proof {
+            address,
+            device: Uuid::new_v4(),
+            nonce: Uuid::new_v4().to_string(),
+            signature: String::new()
+        })
+        .await
+        .is_err());
+    let weak = Arc::downgrade(&state);
+    state.store.pool.close().await;
+    let worker = spawn_sweep(weak, Duration::from_millis(1));
+    tokio::time::sleep(Duration::from_millis(4)).await;
+    drop(state);
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unexpected_accounts_data_and_timeouts() {
+    let mut s = services().await;
+    assert!(s.balances(&public(4)).await.is_err());
+    let h = auth::History::new();
+    assert!(s
+        .respond(&public(5), "balances", &h, None)
+        .await
+        .unwrap()
+        .0
+        .ends_with('…'));
+    assert!(s
+        .positions(&public(4).to_string())
+        .await
+        .contains("Coffer unavailable"));
+    assert!(s
+        .positions(&public(5).to_string())
+        .await
+        .contains("No positions reported"));
+    assert!(s
+        .respond(&public(1), "Quote 2 SOL to USDC", &h, None)
+        .await
+        .unwrap()
+        .0
+        .contains("unavailable"));
+    for i in [3, 4] {
+        let t = chain::Transfer {
+            recipient: public(i),
+            amount: "1".into(),
+            mint: Some(USDC.parse().unwrap()),
+        };
+        assert!(s.transfer(&public(1), &t).await.is_err());
+    }
+    s.profile.model = "incomplete".into();
+    assert!(s.complete(&h, json!({}), "guide").await.is_err());
+    assert!(app("not-a-postgres-url", include_str!("../agent.toml"))
+        .await
+        .is_err());
+}

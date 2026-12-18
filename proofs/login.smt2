@@ -1,0 +1,22 @@
+; One arbitrary unique, immutable challenge and two attempts in DELETE order.
+(declare-const nonce Int)
+(declare-const owner Int)
+(declare-const device Int)
+(declare-const expiry Int)
+(declare-const present Bool)
+(declare-const sig1 Bool)
+(declare-const sig2 Bool)
+(declare-const time1 Int)
+(declare-const time2 Int)
+(declare-const nonce1 Int)
+(declare-const nonce2 Int)
+(declare-const owner1 Int)
+(declare-const owner2 Int)
+(declare-const device1 Int)
+(declare-const device2 Int)
+; Each sig indicates strict verification of that attempt's canonical transcript.
+(define-fun consume ((existsRow Bool) (sig Bool) (n Int) (a Int) (d Int) (t Int)) Bool
+  (and existsRow sig (= nonce n) (= owner a) (= device d) (> expiry t)))
+(define-fun firstOK () Bool (consume present sig1 nonce1 owner1 device1 time1))
+(define-fun remains () Bool (and present (not firstOK)))
+(define-fun secondOK () Bool (consume remains sig2 nonce2 owner2 device2 time2))

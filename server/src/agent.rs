@@ -1,0 +1,395 @@
+use crate::auth::History;
+use crate::{
+    chain::{address, units, Transfer, TransferPlan},
+    upstream::{parse, read},
+    Failure, Result, Services,
+};
+use serde_json::{json, Value};
+use solana_pubkey::Pubkey;
+
+const SOL: &str = "So11111111111111111111111111111111111111112";
+const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+pub(super) fn sensitive(input: &str) -> bool {
+    let mut consecutive = 0;
+    for word in input
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        if word.len() >= 64 {
+            return true;
+        }
+        if bip39::Language::English
+            .find_word(&word.to_ascii_lowercase())
+            .is_some()
+        {
+            consecutive += 1;
+            if consecutive >= 12 {
+                return true;
+            }
+        } else {
+            consecutive = 0
+        }
+    }
+    input.matches(',').count() >= 31 || input.contains("PRIVATE KEY")
+}
+
+fn transfer_request(words: &[&str]) -> Result<Transfer> {
+    let (amount, token, to) = match words {
+        [_, amount, token, join, to] if matches!(join.to_lowercase().as_str(), "to") => {
+            (*amount, *token, *to)
+        }
+        [_, amount, token, to] => (*amount, *token, *to),
+        _ => return Err(Failure::Invalid),
+    };
+    let mint = if token.eq_ignore_ascii_case("sol") {
+        None
+    } else {
+        Some(token.parse().map_err(|_| Failure::Invalid)?)
+    };
+    let decimals = if mint.is_none() {
+        9
+    } else {
+        u8::try_from(amount.split_once('.').map_or(0, |(_, b)| b.len()))
+            .map_err(|_| Failure::Invalid)?
+    };
+    units(amount, decimals)?;
+    Ok(Transfer {
+        amount: amount.into(),
+        recipient: address(to)?,
+        mint,
+    })
+}
+
+struct Quote<'a> {
+    amount: &'a str,
+    input: &'static str,
+    from: &'static str,
+    in_dec: u8,
+    output: &'static str,
+    to: &'static str,
+    out_dec: u8,
+}
+
+fn quote_request<'a>(words: &[&'a str]) -> Result<Quote<'a>> {
+    let [_, amount, input, join, output] = words else {
+        return Err(Failure::Invalid);
+    };
+    if !matches!(join.to_lowercase().as_str(), "to" | "for" | "in" | "->") {
+        return Err(Failure::Invalid);
+    }
+    let (input, from, in_dec, output, to, out_dec) = match (
+        input.to_ascii_uppercase().as_str(),
+        output.to_ascii_uppercase().as_str(),
+    ) {
+        ("SOL", "USDC") => ("SOL", SOL, 9, "USDC", USDC, 6),
+        ("USDC", "SOL") => ("USDC", USDC, 6, "SOL", SOL, 9),
+        _ => return Err(Failure::Invalid),
+    };
+    units(amount, in_dec)?;
+    Ok(Quote {
+        amount,
+        input,
+        from,
+        in_dec,
+        output,
+        to,
+        out_dec,
+    })
+}
+
+fn human(n: u64, decimals: u8) -> String {
+    let digits = usize::from(decimals);
+    let mut result = format!("{n:0width$}", width = digits + 1);
+    if digits > 0 {
+        result.insert(result.len() - digits, '.');
+        result.truncate(result.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    result
+}
+
+fn positive(v: &Value) -> Result<u64> {
+    v.as_str()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .ok_or(Failure::Provider)
+}
+
+impl Services {
+    async fn coffer(&self, q: &Quote<'_>) -> Result<(u64, u64)> {
+        let v = self
+            .tool(
+                "coffer_quote_swap",
+                json!({"amount":q.amount,"tokenIn":q.from,"tokenOut":q.to,"slippageBps":50}),
+            )
+            .await?;
+        if v["tokenIn"]["mint"] != q.from
+            || v["tokenOut"]["mint"] != q.to
+            || v["slippageBps"] != 50
+            || v["tokenIn"]["amount"]
+                .as_str()
+                .and_then(|a| units(a, q.in_dec).ok())
+                != Some(units(q.amount, q.in_dec)?)
+        {
+            return Err(Failure::Provider);
+        }
+        let amount = |key: &str| {
+            v[key]
+                .as_str()
+                .and_then(|s| units(s, q.out_dec).ok())
+                .ok_or(Failure::Provider)
+        };
+        Ok((amount("expectedOut")?, amount("minReceived")?))
+    }
+
+    async fn jupiter(&self, q: &Quote<'_>) -> Result<(u64, u64)> {
+        let raw = units(q.amount, q.in_dec)?;
+        let req = self.http.get(&self.jupiter_url).query(&[
+            ("inputMint", q.from),
+            ("outputMint", q.to),
+            ("amount", &raw.to_string()),
+            ("slippageBps", "50"),
+        ]);
+        let v = parse(&read(req, 65_536).await?)?;
+        if v["inputMint"] != q.from || v["outputMint"] != q.to || positive(&v["inAmount"])? != raw {
+            return Err(Failure::Provider);
+        }
+        Ok((
+            positive(&v["outAmount"])?,
+            positive(&v["otherAmountThreshold"])?,
+        ))
+    }
+
+    async fn quotes(&self, q: Quote<'_>) -> String {
+        let (a, b) = tokio::join!(self.coffer(&q), self.jupiter(&q));
+        let show = |quote: Result<(u64, u64)>| match quote {
+            Ok((out, min)) if min <= out => format!(
+                "{} {} (min {})",
+                human(out, q.out_dec),
+                q.output,
+                human(min, q.out_dec)
+            ),
+            _ => "unavailable".into(),
+        };
+        format!(
+            "Mainnet · {} · {} {}\nCoffer — {}\nJupiter — {}",
+            "quote only",
+            q.amount,
+            q.input,
+            show(a),
+            show(b)
+        )
+    }
+
+    async fn balance_summary(&self, owner: &Pubkey) -> Result<String> {
+        let balances = self.balances(owner).await?;
+        let mut out = String::from("Solana mainnet");
+        for row in balances.iter().take(12) {
+            let n = row.amount.parse().map_err(|_| Failure::Provider)?;
+            out.push_str(&format!("\n{} {}", human(n, row.decimals), row.symbol));
+        }
+        if balances.len() > 12 {
+            out.push_str("\n…");
+        }
+        Ok(out)
+    }
+
+    async fn explain(
+        &self,
+        owner: &Pubkey,
+        text: &str,
+        history: &History,
+        evm: Option<&str>,
+    ) -> Result<String> {
+        let lower = text.to_ascii_lowercase();
+        let about_coffer = ["coffer", "pool", "tvl", "lp", "apy", "range", "mint", "fee"]
+            .iter()
+            .any(|s| lower.contains(s));
+        let stats = async {
+            if !about_coffer || evm.is_some() {
+                return None;
+            }
+            self.tool("coffer_get_overview",json!({})).await.ok().filter(|v|v["network"]=="mainnet")
+              .map(|v|json!({"pools":v["poolCount"],"tvlUSD":v["tvlUsd"],"volume24hUSD":v["volume24hUsd"]}))
+        };
+        let wallet = async {
+            if evm.is_some() {
+                return None;
+            }
+            self.balances(owner).await.ok()
+        };
+        let (stats, balances) = tokio::join!(stats, wallet);
+        let reference = knowledge(text);
+        let context = json!({"network":if evm.is_some(){"avalanche"}else{"solana"},
+            "address":evm.map(str::to_owned).unwrap_or_else(||owner.to_string()),
+            "assets":balances.as_ref().map(|assets|assets.iter().take(24).collect::<Vec<_>>()),
+            "coffer":stats,"protocolReference":reference,"question":text});
+        self.complete(history, context, include_str!("../knowledge/guide.txt"))
+            .await
+    }
+
+    pub async fn respond(
+        &self,
+        owner: &Pubkey,
+        text: &str,
+        history: &History,
+        evm: Option<&str>,
+    ) -> Result<(String, Option<TransferPlan>, Option<&'static str>)> {
+        let words: Vec<_> = text.split_whitespace().collect();
+        let verb = words.first().ok_or(Failure::Invalid)?.to_ascii_lowercase();
+        let second = words.get(1).unwrap_or(&"").to_ascii_lowercase();
+        if evm.is_some() {
+            if matches!(
+                verb.as_str(),
+                "aave"
+                    | "uniswap"
+                    | "uni"
+                    | "avax"
+                    | "swap"
+                    | "approve"
+                    | "wrap"
+                    | "unwrap"
+                    | "send"
+                    | "positions"
+                    | "supply"
+                    | "borrow"
+                    | "withdraw"
+                    | "repay"
+                    | "lp"
+            ) {
+                return Ok((
+                    "Check the Avalanche details in your wallet.".into(),
+                    None,
+                    Some("avalanche"),
+                ));
+            }
+            return Ok((self.explain(owner, text, history, evm).await?, None, None));
+        }
+        let plain = text.trim_end_matches(['?', '.', '!']).to_ascii_lowercase();
+        if matches!(
+            plain.as_str(),
+            "what is my balance" | "show my balances" | "how much sol do i have" | "what do i own"
+        ) {
+            return Ok((self.balance_summary(owner).await?, None, None));
+        }
+        if matches!(
+            plain.as_str(),
+            "show my positions"
+                | "show positions"
+                | "my positions"
+                | "what are my defi positions"
+                | "coffer positions"
+                | "where am i providing liquidity"
+        ) {
+            return Ok((self.positions(&owner.to_string()).await, None, None));
+        }
+        for prefix in [
+            "show pools for ",
+            "find pools for ",
+            "show me pools for ",
+            "coffer pools ",
+            "which pools contain ",
+        ] {
+            if plain.starts_with(prefix) {
+                let term = text[prefix.len()..]
+                    .trim_end_matches(['?', '.', '!'])
+                    .trim();
+                return Ok((self.search_pools(term).await?, None, None));
+            }
+        }
+        let answer = match verb.as_str() {
+            "send" | "transfer" => {
+                let help="Use Send 0.1 SOL to <address> or Send 1 <mint> to <address>. Both standard token accounts must exist.";
+                if let Ok(request) = transfer_request(&words) {
+                    match self.transfer(owner, &request).await {
+                        Ok(plan) => {
+                            return Ok((
+                                "Review the mainnet transfer before signing.".into(),
+                                Some(plan),
+                                None,
+                            ))
+                        }
+                        Err(Failure::Invalid) => help.into(),
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    help.into()
+                }
+            }
+            "coffer" if matches!(second.as_str(), "swap" | "add" | "remove" | "create") => {
+                return Ok((
+                    "Review the Coffer action and spending limits.".into(),
+                    None,
+                    Some("coffer"),
+                ))
+            }
+            "jupiter" if second == "swap" => {
+                return Ok((
+                    "Review the Jupiter route and minimum output.".into(),
+                    None,
+                    Some("jupiter"),
+                ))
+            }
+            "kamino" if matches!(second.as_str(), "supply" | "borrow" | "repay" | "withdraw") => {
+                return Ok((
+                    "Review the Kamino market, amount and liquidation risk.".into(),
+                    None,
+                    Some("kamino"),
+                ))
+            }
+            "positions" if words.len() == 1 => self.positions(&owner.to_string()).await,
+            "kamino" if second == "positions" && words.len() <= 3 => {
+                self.kamino(&owner.to_string(), words.get(2).copied())
+                    .await?
+            }
+            "pools" if words.len() == 2 => self.search_pools(words[1]).await?,
+            "pools" => "Use Pools <ticker or mint> to check for exact matches.".into(),
+            "quote" | "swap" => match quote_request(&words) {
+                Ok(q) => self.quotes(q).await,
+                Err(_) => "Try Quote 0.1 SOL to USDC. Quotes do not submit trades.".into(),
+            },
+            "balance" | "balances" if words.len() == 1 => self.balance_summary(owner).await?,
+            _ => self.explain(owner, text, history, None).await?,
+        };
+        Ok((answer, None, None))
+    }
+}
+
+// Read the SDK snapshot once. Name matches outrank fuzzy descriptions and
+// lookup results can influence explanations only, never transaction bytes.
+fn knowledge(text: &str) -> Vec<&'static str> {
+    use std::sync::OnceLock;
+    static INDEX: OnceLock<Vec<(String, &'static str)>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        include_str!("../knowledge/coffer.jsonl")
+            .lines()
+            .filter_map(|line| {
+                let v = parse(line).ok()?;
+                Some((
+                    v["name"].as_str()?.replace('_', " ").to_ascii_lowercase(),
+                    line,
+                ))
+            })
+            .collect()
+    });
+    let q = text.to_ascii_lowercase().replace('_', " ");
+    let mut scores: Vec<_> = index
+        .iter()
+        .filter_map(|(name, line)| {
+            let score = if q.contains(name) {
+                100 + name.len()
+            } else {
+                name.split_whitespace()
+                    .filter(|w| w.len() >= 4 && q.split_whitespace().any(|v| v == *w))
+                    .count()
+            };
+            (score > 0).then_some((score, *line))
+        })
+        .collect();
+    scores.sort_by_key(|r| std::cmp::Reverse(r.0));
+    scores
+        .into_iter()
+        .take(3)
+        .map(|(_, l)| l.get(..l.len().min(1600)).unwrap_or_default())
+        .collect()
+}

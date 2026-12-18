@@ -1,0 +1,11 @@
+(assert (or
+  (distinct ((_ extract 95 64) systemData) #x02000000)
+  (distinct (decode ((_ extract 63 0) systemData)) amount)
+  (distinct ((_ extract 79 72) tokenData) #x0c)
+  (distinct (decode ((_ extract 71 8) tokenData)) amount)
+  (distinct ((_ extract 7 0) tokenData) decimals)
+  (distinct (key sourceIx) (ata sender mint))
+  (distinct (key mintIx) mint)
+  (distinct (key destIx) (ata recipient mint))
+  (distinct (key 0) sender)
+  (distinct (key programIx) tokenProgram)))

@@ -1,0 +1,229 @@
+mod agent;
+mod auth;
+mod chain;
+mod model;
+mod portfolio;
+mod session;
+mod upstream;
+
+use auth::{Identity, Proof, Store};
+use axum::{
+    extract::{ConnectInfo, DefaultBodyLimit, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use chain::address;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use session::Memory;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use upstream::Services;
+use uuid::Uuid;
+
+struct Api {
+    services: Services,
+    memory: Memory,
+    store: Store,
+}
+type App = Arc<Api>;
+type Reply = Result<Json<Value>>;
+
+#[derive(Debug)]
+enum Failure {
+    Invalid,
+    Unauthorized,
+    Busy,
+    Conflict,
+    Provider,
+    Timeout,
+    Unavailable,
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Busy => StatusCode::TOO_MANY_REQUESTS,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::Provider => StatusCode::BAD_GATEWAY,
+            Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        let mut response = (status, Json(json!({"error":status.as_u16()}))).into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+        }
+        response
+    }
+}
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Question {
+    message: String,
+    session: Uuid,
+    chain: Option<String>,
+    evm_address: Option<String>,
+}
+
+async fn challenge(
+    State(s): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(id): Json<Identity>,
+) -> Reply {
+    let _slot = s.memory.reserve(peer.ip(), None)?;
+    Ok(Json(json!({"nonce":s.store.challenge(id).await?})))
+}
+async fn login(
+    State(s): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(proof): Json<Proof>,
+) -> Reply {
+    let _slot = s.memory.reserve(peer.ip(), None)?;
+    Ok(Json(s.store.login(proof).await?))
+}
+async fn reset(
+    State(s): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Reply {
+    let _slot = s.memory.reserve(peer.ip(), None)?;
+    let c = s.store.claims(&headers)?;
+    Ok(Json(json!({"session":s.store.current(&c,true).await?.id})))
+}
+async fn wallet(
+    State(s): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Reply {
+    let _slot = s.memory.reserve(peer.ip(), None)?;
+    let c = s.store.claims(&headers)?;
+    let assets = s.services.balances(&address(&c.sub)?).await?;
+    Ok(Json(
+        json!({"network":"mainnet","address":c.sub,"assets":assets}),
+    ))
+}
+async fn chat(
+    State(s): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(q): Json<Question>,
+) -> Reply {
+    let c = s.store.claims(&headers)?;
+    let text = q.message.trim();
+    let evm = match (
+        q.chain.as_deref().unwrap_or("solana"),
+        q.evm_address.as_deref(),
+    ) {
+        ("solana", None) => None,
+        ("avalanche", Some(a))
+            if a.len() == 42
+                && a.starts_with("0x")
+                && a[2..].bytes().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            Some(a)
+        }
+        _ => return Err(Failure::Invalid),
+    };
+    if text.is_empty() || text.encode_utf16().count() > 1024 || agent::sensitive(text) {
+        return Err(Failure::Invalid);
+    }
+    let _slot = s.memory.reserve(peer.ip(), Some(&c.sub))?;
+    let convo = s.store.current(&c, false).await?;
+    if q.session != convo.id {
+        return Err(Failure::Conflict);
+    }
+    let (answer, plan, action) = tokio::time::timeout(
+        Duration::from_secs(42),
+        s.services
+            .respond(&address(&c.sub)?, text, &convo.history, evm),
+    )
+    .await
+    .map_err(|_| Failure::Timeout)??;
+    s.store
+        .save(
+            &c,
+            convo,
+            if evm.is_some() {
+                format!("[Avalanche] {text}")
+            } else {
+                text.to_owned()
+            },
+            answer.clone(),
+        )
+        .await?;
+    Ok(Json(
+        json!({"session":q.session,"answer":answer,"plan":plan,"action":action}),
+    ))
+}
+
+fn routes(s: App) -> Router {
+    Router::new()
+        .route("/health", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/v1/challenge", post(challenge))
+        .route("/v1/login", post(login))
+        .route("/v1/wallet", get(wallet))
+        .route("/v1/chat", post(chat))
+        .route("/v1/reset", post(reset))
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async move {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                response
+            },
+        ))
+        .with_state(s)
+}
+
+async fn connect(database_url: &str, services: Services) -> Result<App> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(6)
+        .acquire_timeout(Duration::from_secs(4))
+        .connect(database_url)
+        .await?;
+    sqlx::raw_sql(include_str!("../schema.sql"))
+        .execute(&pool)
+        .await?;
+    // A restart signs users out. The next local unlock resumes the durable conversation.
+    let mut key = vec![0; 32];
+    getrandom::fill(&mut key).map_err(|_| Failure::Unavailable)?;
+    let state = Arc::new(Api {
+        services,
+        memory: Memory::new(),
+        store: Store { pool, key },
+    });
+    spawn_sweep(Arc::downgrade(&state), Duration::from_secs(60));
+    Ok(state)
+}
+
+fn spawn_sweep(weak: std::sync::Weak<Api>, interval: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(s) = weak.upgrade() {
+            if s.store.prune().await.is_err() {
+                eprintln!("Session expiry sweep failed");
+            }
+            drop(s);
+            tokio::time::sleep(interval).await;
+        }
+    })
+}
+
+pub async fn app(database_url: &str, config: &str) -> std::io::Result<Router> {
+    let services = Services::production(model::Profile::load(config)?);
+    let s = connect(database_url, services)
+        .await
+        .map_err(|_| std::io::Error::other("CWallet database initialization failed"))?;
+    Ok(routes(s))
+}
+
+#[cfg(test)]
+mod tests;
