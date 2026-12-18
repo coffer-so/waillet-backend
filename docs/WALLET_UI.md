@@ -1,6 +1,6 @@
 # Wallet UI v1
 
-The extension calls `POST https://waillet-be.coffer.so/v1/chat` with its existing Bearer token and JSON. Set `uiVersion: 1` to request typed blocks. Omitting it on a message keeps the original response shape. Enable v1 only after the client has a v1 decoder. The [standalone Coffer FAQ](../SPEC.md#public-coffer-faq) has no connection to this session or its cards.
+The production endpoint is `POST https://waillet-be.coffer.so/v1/chat`. Both chat modes use the existing Bearer token and return one JSON object. Set `uiVersion: 1` to request typed blocks. Omitting it on a message keeps the original response shape. Enable v1 only after the client has a v1 decoder. The [standalone Coffer FAQ](../SPEC.md#public-coffer-faq) has no connection to this session or its cards.
 
 [Response schema and wallet-open request](wallet-ui.schema.json) · [Unsigned examples](examples/) · [Login and reset](../SPEC.md#sign-in-with-a-solana-wallet) · [Local approval](../SPEC.md#wallet-approval-boundary)
 
@@ -30,14 +30,56 @@ Opening is limited to one event per authenticated Solana address per chain per t
 
 ## Extension integration
 
-The inspected [extension revision](https://github.com/coffer-so/waillet-extension/tree/82a18a1d2d0027d7d280254caff0aabd1c5a1d24/src) treats any truthy legacy plan as a Solana message. Route negotiated replies before that branch. Keep the existing legacy path separate. The backend ships no executable code, HTML, CSS, arbitrary URLs or callbacks. Render native components from a fixed registry. A future Swift client can use the same schema.
+### Current extension behavior
 
-| Extension location under src | Integration |
+[Extension main at `e774219`](https://github.com/coffer-so/waillet-extension/tree/e774219a9fe65a411fa78261abfef09e71723065/src) still uses legacy chat. Its [API origin][env] comes from `VITE_AGENT_API_URL` and defaults to `http://127.0.0.1:8787`. Configure the production origin and extension host permission together. Deploying the backend alone leaves these client behaviors unchanged.
+
+| Client code | Current behavior |
 |---|---|
-| `shared/api/queries/chat/index.ts`, `shared/types/agent.ts` | Add the two request variants and the v1 discriminator. Bundle the schema locally and validate the entire response. |
-| `pages/Home/lib/usePortfolio.ts`, `useBalances.ts` | Trigger one welcome after unlock. Use its bounded snapshot for the bubble. Refresh on-chain balances immediately before spending. |
-| `pages/Home/components/Chat/lib/buildProposals.ts`, `parseCommand.ts` | Check the selected network, session, account and current explicit intent. Branch by card kind before invoking any decoder. |
-| `shared/chains/solana/transferPlan.ts` | Support validated two-instruction ATA creation and Token-2022 only after implementing local checks. An unsupported decoder must disable review. |
+| [`shared/api/queries/chat/index.ts`][api] and [`shared/types/agent.ts`][types] | Sends `session`, `message`, `chain` and an Avalanche-only `evm_address`. Reads `session`, `answer`, `plan` and `action`. Ignores `suggestions` and `ui`. |
+| [`Chat/lib/createAgentTransport.ts`][transport] and [`MessagePart/partRegistry.ts`][registry] | The AI SDK awaits the full JSON response, then streams `reply.answer` locally. The only registered data parts are `data-proposal` and `data-notice`. No server streaming endpoint is needed. |
+| [`Chat/hooks/useAgentChat.ts`][turn] and [`Chat/lib/buildProposals.ts`][build] | Unlock triggers login only. Any non-null plan goes to the Solana verifier. With a null plan, the [local parser][parser] accepts Coffer swaps, AVAX or USDC sends on Avalanche and Aave USDC supply or withdrawal from the original message. Local requests wait for [stream completion][finish] before entering review. |
+| [`BalanceBar`][bar], [`usePortfolio.ts`][portfolio] and [`TokensModal`][tokens] | The balance bar sums priced assets across both chains using local adapters and price queries. The token modal shows the active chain. The v1 welcome covers one account on one chain and reports any missing prices. Keep its subtotal separate. |
+
+### Check both clients before a backend change
+
+Read the remote refs without changing either working tree. If a revision changed or a branch disappeared, review the current request and response handlers before release.
+
+```sh
+git ls-remote --symref git@github.com:coffer-so/frontend.git HEAD refs/heads/feature/home-ai-faq-1218
+git ls-remote --symref git@github.com:coffer-so/waillet-extension.git HEAD
+```
+
+- **Site, 2026-12-18.** [Main `bb092caf`](https://github.com/coffer-so/frontend/blob/bb092caf4f3ab3cb0ed326183d09e42ba6f2e55d/src/pages/lite/Explore/ExploreLite.tsx#L20) still renders HowItWorks. The [FAQ branch at `9a5fbfa1`](https://github.com/coffer-so/frontend/blob/9a5fbfa11f3ccdf06cadb07416ea19937b09bafc/src/shared/api/queries/faq/askCoffer.ts#L17-L46) sends only `question` to the [anonymous FAQ](../SPEC.md#public-coffer-faq) and reads `answer`. Check CORS from both allowed origins and test 429 responses. The client caps `Retry-After` at one hour even when the daily limit lasts longer. The [production workflow](https://github.com/coffer-so/frontend/blob/bb092caf4f3ab3cb0ed326183d09e42ba6f2e55d/.github/workflows/deploy-prod.yml#L22-L27) pulls main. Verify the live build separately.
+- **Chrome, `e774219`.** [Nginx](../deploy/edge/tls.conf.in) discards any incoming `X-Waillet-Client`. Only on `/v1/chat` with an origin matching `^chrome-extension://[a-p]{32}$` does it forward `X-Waillet-Client: chrome`. The backend receives no extension ID. This hint grants no permissions.
+- **Check both chat modes.** For unversioned Chrome requests, the [compatibility adapter](../server/src/legacy_chrome.rs) removes EVM plans before [proposal handling][build]. Only funded, supported Aave USDC supply or withdrawal plans retain `action` for local construction. Other EVM plans become text-only previews. Existing handoffs without a plan, including sends, stay unchanged. `uiVersion: 1` always selects the full v1 response.
+
+The local API also recognizes the same Chrome origin directly when Nginx is absent. A build targeting loopback only reaches a running local API. For production set `VITE_AGENT_API_URL=https://waillet-be.coffer.so` and verify the corresponding host permission in the built manifest.
+
+### Migration and fallback
+
+1. **Negotiate per request.** Extend the request and reply types. Keep legacy messages unchanged until the bundled Draft 2020-12 decoder and renderers are ready. Validate a v1 reply against the original request, current account, chain and session before updating state. A malformed or unsupported response gets a local notice and no actions. Never replay a failed message through legacy chat. Apply any rollback to subsequent messages.
+2. **Load welcome separately.** After [`ensureSession()`][session], use a dedicated read with the `walletOpenRequest` definition and the [local schema version][vault]. The normal message helper requires text and [resets chat on 409][send]. For welcome, preserve history, refresh the login on conflict and retain `Retry-After` on 429 before the [Axios interceptor][axios] drops the headers. If unavailable, keep the existing balance bar and composer usable. Replace one ephemeral assistant message through `setMessages`. Keep restored history text-only.
+3. **Map blocks to local parts.** Keep the existing `writeText` path for `answer` and skip the matching `text` block in `extras`. Add typed registry components for portfolio, positions, price changes, opportunities, quotes, suggestions and builders. Use a fixed mapping to local components. Ignore executable markup and never interpret server strings as callbacks. Invalidate pending parts on lock, account change, chain change or reset.
+4. **Gate every proposal.** Route a validated v1 transaction by kind before calling the legacy plan handler. Keep previews read-only. The [Solana verifier][verify] requires one instruction and does not compare the plan to the user's text. Add independent intent checks, explicit support for associated token account creation and token extensions, and a separate Avalanche decoder before enabling those reviews. Queue only locally verified requests tied to the pending turn. Disable unsupported builders and leave `prefill` as a draft.
+
+[env]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/shared/config/env.ts#L4-L8
+[api]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/shared/api/queries/chat/index.ts#L57-L72
+[types]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/shared/types/agent.ts#L1-L26
+[transport]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/components/Chat/lib/createAgentTransport.ts#L152-L180
+[registry]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/components/Chat/components/MessagePart/partRegistry.ts#L8-L21
+[turn]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/components/Chat/hooks/useAgentChat.ts#L155-L190
+[build]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/components/Chat/lib/buildProposals.ts#L22-L54
+[parser]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/components/Chat/lib/parseCommand.ts#L58-L67
+[finish]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/components/Chat/hooks/useAgentChat.ts#L93-L105
+[bar]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/components/BalanceBar/BalanceBar.tsx#L37-L61
+[portfolio]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/lib/usePortfolio.ts#L8-L34
+[tokens]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/pages/Home/components/TokensModal/TokensModal.tsx#L19-L33
+[session]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/providers/AgentProvider/AgentProvider.tsx#L89-L100
+[vault]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/shared/lib/vault/store.ts#L8-L20
+[send]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/shared/api/queries/chat/sendChatMessage.ts#L12-L34
+[axios]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/shared/api/instances/agent.ts#L53-L66
+[verify]: https://github.com/coffer-so/waillet-extension/blob/e774219a9fe65a411fa78261abfef09e71723065/src/shared/chains/solana/transferPlan.ts#L133-L167
 
 Example request adapter. Call this from an extension context with host permission. Supply a bundled JSON Schema 2020-12 validator and a current-account check. Server times are Unix seconds unless specified.
 

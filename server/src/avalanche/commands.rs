@@ -17,7 +17,7 @@ enum Intent<'a> {
         amount: u128,
     },
     Help(&'static str),
-    Wallet,
+    Wallet(&'static str),
     Question,
 }
 
@@ -111,7 +111,10 @@ fn parse<'a>(words: &[&'a str]) -> Intent<'a> {
             }
         }
         ["aave", "supply" | "withdraw" | "borrow" | "repay", ..] => Help(LENDING),
-        ["send" | "wrap" | "unwrap" | "lp", ..] => Wallet,
+        ["send", ..] => Wallet("send"),
+        ["wrap", ..] => Wallet("wrap"),
+        ["unwrap", ..] => Wallet("unwrap"),
+        ["lp", ..] => Wallet("lp"),
         _ => Question,
     }
 }
@@ -180,23 +183,33 @@ fn reverse_handoff(text: &str) -> bool {
         && fixed(amount, 6).is_some_and(|n| n > 0)
 }
 
+// Use the same command grammar for the legacy action and its v1 builder.
+fn classify<'a>(text: &str, lower: &'a str) -> (Intent<'a>, bool) {
+    if reverse_handoff(text) {
+        return (Intent::Wallet("swap"), false);
+    }
+    let lower = lower.strip_suffix(['?', '!', '.']).unwrap_or(lower);
+    let words: Vec<_> = lower.split_whitespace().collect();
+    if matches!(words.first(), Some(&"обменяй" | &"свапни" | &"поменяй")) {
+        (russian_swap(&words), true)
+    } else {
+        (parse(&words), false)
+    }
+}
+
+pub(crate) fn wallet_operation(text: &str) -> Option<&'static str> {
+    match classify(text, &text.to_lowercase()).0 {
+        Intent::Wallet(op) => Some(op),
+        _ => None,
+    }
+}
+
 type Reply = (String, Option<Value>, Option<&'static str>);
 
 impl Services {
     pub(crate) async fn evm_command(&self, evm: &str, text: &str) -> Result<Option<Reply>> {
-        let lower = text
-            .strip_suffix(['?', '!', '.'])
-            .unwrap_or(text)
-            .to_lowercase();
-        let words: Vec<_> = lower.split_whitespace().collect();
-        let russian = matches!(words.first(), Some(&"обменяй" | &"свапни" | &"поменяй"));
-        let intent = if reverse_handoff(text) {
-            Intent::Wallet
-        } else if russian {
-            russian_swap(&words)
-        } else {
-            parse(&words)
-        };
+        let lower = text.to_lowercase();
+        let (intent, russian) = classify(text, &lower);
         if matches!(intent, Intent::Swap { .. } | Intent::Lending { .. })
             && (evm.len() != 42
                 || !evm.starts_with("0x")
@@ -208,7 +221,7 @@ impl Services {
         let reply = match intent {
             Intent::Help(msg) => (msg.to_owned(), None, None),
             Intent::Question => return Ok(None),
-            Intent::Wallet => (WALLET.to_owned(), None, Some("avalanche")),
+            Intent::Wallet(_) => (WALLET.to_owned(), None, Some("avalanche")),
             Intent::Swap {
                 amount,
                 native,

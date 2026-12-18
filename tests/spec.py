@@ -51,8 +51,12 @@ class Contract(unittest.TestCase):
         self.assertEqual(set(request), {"question"})
         self.assertIsInstance(request["question"], str)
         self.assertTrue(request["question"].strip())
-        self.assertLessEqual(len(request["question"]), 320)
-        self.assertLessEqual(len(json.dumps(request).encode()), 2048)
+        self.assertLessEqual(len(request["question"]), 600)
+        self.assertLessEqual(len(json.dumps(request).encode()), 8192)
+        for rule in ("600 Unicode", "8,192 bytes", "5 seconds between admissions",
+                     "60 admissions per IP per rolling hour", "50 overall per rolling minute",
+                     'get("Retry-After")'):
+            self.assertIn(rule, sections)
         self.assertEqual(set(response), {"answer"})
         self.assertIsInstance(response["answer"], str)
         self.assertIn("Coffer", response["answer"])

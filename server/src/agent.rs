@@ -61,6 +61,25 @@ fn transfer_request(words: &[&str]) -> Result<Transfer> {
     })
 }
 
+const QUOTE_BPS: u64 = 50;
+
+fn valid_minimum(out: u64, min: u64) -> bool {
+    // Match integer rounding in output base units without overflowing u64.
+    let floor = u128::from(out) * u128::from(10_000 - QUOTE_BPS) / 10_000;
+    min > 0 && min <= out && u128::from(min) >= floor
+}
+
+#[test]
+fn quote_minimum_rounds_down_once_in_raw_units() {
+    assert!(valid_minimum(201, 199));
+    assert!(!valid_minimum(201, 198));
+    assert!(valid_minimum(1, 1));
+    assert!(!valid_minimum(1, 0));
+    assert!(!valid_minimum(1, 2));
+    assert!(valid_minimum(u64::MAX, u64::MAX));
+    assert!(!valid_minimum(u64::MAX, u64::MAX / 2));
+}
+
 struct Quote<'a> {
     amount: &'a str,
     input: &'static str,
@@ -142,12 +161,12 @@ impl Services {
         let v = self
             .tool(
                 "coffer_quote_swap",
-                json!({"amount":q.amount,"tokenIn":q.from,"tokenOut":q.to,"slippageBps":50}),
+                json!({"amount":q.amount,"tokenIn":q.from,"tokenOut":q.to,"slippageBps":QUOTE_BPS}),
             )
             .await?;
         if v["tokenIn"]["mint"] != q.from
             || v["tokenOut"]["mint"] != q.to
-            || v["slippageBps"] != 50
+            || v["slippageBps"] != QUOTE_BPS
             || v["tokenIn"]["amount"]
                 .as_str()
                 .and_then(|a| units(a, q.in_dec).ok())
@@ -170,10 +189,14 @@ impl Services {
             ("inputMint", q.from),
             ("outputMint", q.to),
             ("amount", &raw.to_string()),
-            ("slippageBps", "50"),
+            ("slippageBps", &QUOTE_BPS.to_string()),
         ]);
         let v = parse(&read(req, 65_536).await?)?;
-        if v["inputMint"] != q.from || v["outputMint"] != q.to || positive(&v["inAmount"])? != raw {
+        if v["inputMint"] != q.from
+            || v["outputMint"] != q.to
+            || positive(&v["inAmount"])? != raw
+            || v.get("slippageBps").is_some_and(|bps| *bps != QUOTE_BPS)
+        {
             return Err(Failure::Provider);
         }
         Ok((
@@ -202,7 +225,7 @@ impl Services {
         let (a, b) = tokio::join!(self.coffer(&q), self.jupiter(&q));
         let mut routes = vec![];
         let mut show = |quote: Result<(u64, u64)>, kind, protocol| match quote {
-            Ok((out, min)) if min <= out => {
+            Ok((out, min)) if valid_minimum(out, min) => {
                 let expected = human(out, q.out_dec);
                 let minimum = human(min, q.out_dec);
                 routes.push(json!({"protocol":protocol,"expected":expected,"minimum":minimum}));
@@ -222,7 +245,7 @@ impl Services {
         );
         (
             answer,
-            json!({"type":"quotes","input":q.input,"output":q.output,"amount":q.amount,"slippageBps":50,"routes":routes}),
+            json!({"type":"quotes","input":q.input,"output":q.output,"amount":q.amount,"slippageBps":QUOTE_BPS,"routes":routes}),
         )
     }
 

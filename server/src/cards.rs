@@ -40,14 +40,16 @@ fn builder(family: &str, operation: &str) -> Value {
 }
 
 fn handoff(family: &str, text: &str) -> Option<Value> {
+    if family == "avalanche" {
+        let op = crate::avalanche::wallet_operation(text)?;
+        return Some(builder(if op == "send" { "send" } else { family }, op));
+    }
     let lower = text.to_ascii_lowercase();
     let words = lower.split_whitespace().collect::<Vec<_>>();
     let op = match (family, words.as_slice()) {
         ("coffer", ["coffer", op @ ("swap" | "add" | "remove" | "create"), ..])
         | ("jupiter", ["jupiter", op @ "swap", ..])
-        | ("kamino", ["kamino", op @ ("supply" | "withdraw" | "borrow" | "repay"), ..])
-        | ("avalanche", ["uniswap", op @ ("swap" | "lp"), ..])
-        | ("avalanche", [op @ ("wrap" | "unwrap" | "lp"), ..]) => *op,
+        | ("kamino", ["kamino", op @ ("supply" | "withdraw" | "borrow" | "repay"), ..]) => *op,
         _ => return None,
     };
     Some(builder(family, op))

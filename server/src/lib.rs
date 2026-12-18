@@ -13,6 +13,7 @@ mod faq;
 mod faq_knowledge;
 mod faq_limit;
 mod guard;
+mod legacy_chrome;
 mod market_facts;
 mod model;
 pub mod monitor;
@@ -141,7 +142,10 @@ async fn chat(
     let c = s.store.claims(&headers)?;
     // One deadline for the authenticated operation, including SQL admission and save.
     match request {
-        ChatRequest::Message(q) => upstream::bounded(chat_turn(&s, ip, c, q)).await,
+        ChatRequest::Message(q) => {
+            let chrome = legacy_chrome::requested(&headers);
+            upstream::bounded(chat_turn(&s, ip, c, q, chrome)).await
+        }
         ChatRequest::Open(event) => upstream::bounded_open(welcome::open(&s, ip, c, event)).await,
     }
 }
@@ -149,13 +153,15 @@ async fn chat(
 fn active_account<'a>(
     chain: Option<&str>,
     evm_address: Option<&'a str>,
+    require_nonzero: bool,
 ) -> Result<Option<&'a str>> {
     match (chain.unwrap_or("solana"), evm_address) {
         ("solana", None) => Ok(None),
         ("avalanche", Some(a))
             if a.len() == 42
                 && a.starts_with("0x")
-                && a[2..].bytes().all(|c| c.is_ascii_hexdigit()) =>
+                && a[2..].bytes().all(|c| c.is_ascii_hexdigit())
+                && (!require_nonzero || a[2..].bytes().any(|c| c != b'0')) =>
         {
             Ok(Some(a))
         }
@@ -163,14 +169,14 @@ fn active_account<'a>(
     }
 }
 
-async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
+async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question, chrome: bool) -> Reply {
     let rich = match q.ui_version {
         None => false,
         Some(1) => true,
         _ => return Err(Failure::Invalid),
     };
     let text = q.message.trim();
-    let evm = active_account(q.chain.as_deref(), q.evm_address.as_deref())?;
+    let evm = active_account(q.chain.as_deref(), q.evm_address.as_deref(), rich)?;
     if text.is_empty() || text.encode_utf16().count() > 1024 {
         return Err(Failure::Invalid);
     }
@@ -211,12 +217,16 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
             .services
             .respond_with_context(&owner, text, &convo.history, evm, &fresh)
             .await?;
-        cards::Turn {
+        let mut turn = cards::Turn {
             answer,
             plan,
             action,
             ui: None,
+        };
+        if chrome && evm.is_some() {
+            legacy_chrome::adapt(text, &mut turn);
         }
+        turn
     };
     s.store
         .save(

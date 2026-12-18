@@ -108,7 +108,8 @@ async fn text_cannot_create_review_cards_or_call_a_builder() {
     assert!(quote.plan.is_none());
     let card = quote.ui.unwrap()["blocks"][1].clone();
     assert_eq!(card["routes"][0]["expected"], "5.45");
-    assert_eq!(card["routes"][1]["minimum"], "5.3");
+    assert_eq!(card["routes"][0]["minimum"], "5.42275");
+    assert_eq!(card["routes"][1]["minimum"], "5.373");
     for (q, family) in [
         ("Jupiter swap", "jupiter"),
         ("Coffer create", "coffer"),
@@ -123,6 +124,64 @@ async fn text_cannot_create_review_cards_or_call_a_builder() {
     assert_eq!(ui["blocks"][1]["coverage"], "partial");
     assert_eq!(ui["blocks"][2]["sources"]["uniswapNfts"], "3");
     assert_eq!(ui["blocks"][2]["sources"]["aave"]["healthFactor"], "2");
+}
+
+#[tokio::test]
+async fn avalanche_local_forms_follow_the_command_parser_without_creating_plans() {
+    let s = services().await;
+    for (q, family, op) in [
+        ("Please wrap 1 AVAX", "avalanche", "wrap"),
+        (
+            "Can you unwrap 1 WAVAX on Avalanche?",
+            "avalanche",
+            "unwrap",
+        ),
+        ("LP?", "avalanche", "lp"),
+        ("Please Uniswap LP!", "avalanche", "lp"),
+        ("Please send 1 AVAX", "send", "send"),
+        ("Uniswap swap 10 USDC to WAVAX", "avalanche", "swap"),
+    ] {
+        let r = turn(&s, q, Some(EVM)).await;
+        assert!(r.plan.is_none());
+        assert_eq!(r.action, Some("avalanche"));
+        assert_eq!(
+            r.ui.unwrap()["blocks"][1],
+            json!({"type":"builder","control":"open","family":family,"operation":op}),
+            "{q}"
+        );
+    }
+    for q in [
+        "Please Uniswap swap 10 USDC to WAVAX",
+        "Uniswap swap 1 USDC to WAVAX?",
+    ] {
+        let r = turn(&s, q, Some(EVM)).await;
+        assert!(r.plan.is_none() && r.action.is_none());
+        assert_eq!(r.ui.unwrap()["blocks"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn quote_card_discards_inconsistent_minimum_or_slippage_independently() {
+    let mut s = services().await;
+    for (bps, min) in [(50, "5372999"), (100, "5373000")] {
+        s.jupiter_url = resilience::fixture(Router::new().route(
+            "/",
+            get(move || async move {
+                Json(
+                    json!({"inputMint":SOL,"outputMint":USDC,"inAmount":"100000000",
+                "outAmount":"5400000","otherAmountThreshold":min,"slippageBps":bps}),
+                )
+            }),
+        ))
+        .await;
+        let r = turn(&s, "Quote 0.1 SOL to USDC", None).await;
+        assert!(r.plan.is_none() && r.action.is_none());
+        assert!(r.answer.contains("Jupiter — unavailable"));
+        let card = r.ui.unwrap()["blocks"][1].clone();
+        assert_eq!(card["slippageBps"], 50);
+        assert_eq!(card["routes"].as_array().unwrap().len(), 1);
+        assert_eq!(card["routes"][0]["protocol"], "coffer");
+    }
 }
 
 #[tokio::test]
@@ -232,4 +291,67 @@ fn deployment_flag_is_strict_and_test_limits_allow_two_people() {
         Failure::Cooldown.into_response().headers()["Retry-After"],
         "10"
     );
+}
+
+#[tokio::test]
+async fn chrome_compatibility_is_confined_to_unversioned_avalanche_plans() {
+    let state = connect(
+        &std::env::var("CWALLET_TEST_DATABASE_URL").unwrap(),
+        services().await,
+    )
+    .await
+    .unwrap();
+    let r = routes(state);
+    let auth = call(
+        &r,
+        "POST",
+        "/v1/login",
+        proof(&r, 187, Uuid::new_v4()).await,
+        "",
+    )
+    .await
+    .1;
+    let token = auth["token"].as_str().unwrap();
+    let mut body = json!({"message":"Aave borrow 1 USDC","session":auth["session"],"chain":"avalanche","evm_address":EVM});
+    let zero = format!("0x{}", "0".repeat(40));
+    let mut bad = body.clone();
+    bad["uiVersion"] = json!(1);
+    bad["evm_address"] = json!(zero);
+    assert_eq!(
+        call(&r, "POST", "/v1/chat", bad.clone(), token).await.0,
+        400
+    );
+    bad.as_object_mut().unwrap().remove("message");
+    bad["event"] = json!("wallet_open");
+    bad["storageVersion"] = json!(1);
+    assert_eq!(call(&r, "POST", "/v1/chat", bad, token).await.0, 400);
+
+    for rich in [false, true] {
+        if rich {
+            body["uiVersion"] = json!(1);
+        }
+        let req = Request::post("/v1/chat")
+            .extension(ConnectInfo(
+                "127.0.0.1:43000".parse::<SocketAddr>().unwrap(),
+            ))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("X-Waillet-Client", "chrome")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = r.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let reply: Value =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        if rich {
+            assert_eq!(reply["plan"]["kind"], "avalanche-aave");
+            assert_eq!(reply["action"], "avalanche");
+            assert_eq!(reply["ui"]["version"], 1);
+        } else {
+            assert!(
+                reply["plan"].is_null() && reply["action"].is_null() && reply.get("ui").is_none()
+            );
+            assert!(reply["answer"].as_str().unwrap().contains("Preview only"));
+        }
+    }
 }

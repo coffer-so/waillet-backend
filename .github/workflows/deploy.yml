@@ -36,6 +36,7 @@ jobs:
           npm ci --prefix tools/playground --ignore-scripts --no-audit --no-fund
           node --test tools/playground/*.test.mjs
           /usr/bin/python3 -m unittest discover -s tests -p '*.py'
+          /usr/bin/python3 -B -m unittest discover -s tools/knowledge -p 'test_*.py'
       - name: Build Linux release
         id: package
         shell: bash

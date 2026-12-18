@@ -3,6 +3,11 @@ limit_req_zone $binary_remote_addr zone=waillet_faq:1m rate=5r/s;
 limit_req_zone $binary_remote_addr zone=waillet_release:1m rate=3r/m;
 limit_conn_zone $binary_remote_addr zone=waillet_conn:1m;
 limit_conn_zone $binary_remote_addr zone=waillet_faq_conn:1m;
+# Only a rendering hint. Discard client-supplied hints and extension IDs.
+map "$uri:$http_origin" $waillet_client {
+    default "";
+    "~^/v1/chat:chrome-extension://[a-p]{32}$" chrome;
+}
 geo $realip_remote_addr $waillet_loopback {
     default 0;
     127.0.0.1 1;
@@ -65,6 +70,7 @@ server {
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header Authorization $http_authorization;
+    proxy_set_header X-Waillet-Client $waillet_client;
     proxy_set_header Content-Type $http_content_type;
     proxy_set_header Content-Encoding $http_content_encoding;
     proxy_set_header Connection "";

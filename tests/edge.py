@@ -193,6 +193,21 @@ class TestOrigin(unittest.TestCase):
             self.assertEqual(backend.headers["Content-Type"], "application/gzip")
             self.assertEqual(backend.headers["Authorization"], "Bearer sensitive-example")
 
+    def test_legacy_client_hint_is_chat_only_and_strips_extension_id(self):
+        with self.origin() as (request, backend):
+            extension = "chrome-extension://" + "a" * 32
+            for path, origin, expected in [
+                ("/v1/chat", extension, "chrome"),
+                ("/v1/chat", extension + ".example.org", None),
+                ("/v1/chat", "https://coffer.so", None),
+                ("/v1/login", extension, None),
+                ("/v1/chat", "", None),
+            ]:
+                headers = {"Origin": origin, "X-Waillet-Client": "chrome"}
+                self.assertEqual(request(path, "POST", headers, b"{}"), 204)
+                self.assertEqual(backend.headers.get("X-Waillet-Client"), expected)
+                self.assertNotIn("Origin", backend.headers)
+
     def test_public_faq_isolated_headers_and_preflight(self):
         path = "/v1/coffer/faq"
         origin = "https://coffer.so"

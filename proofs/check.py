@@ -32,7 +32,7 @@ BINDINGS = {
     "server/src/faq.rs": ["s.store.admit_faq(ip).await?;"],
     "server/src/lib.rs": [
         "s.store.admit_chat(&c.sub).await?;",
-        "upstream::bounded(chat_turn(&s, ip, c, q)).await",
+        "upstream::bounded(chat_turn(&s, ip, c, q, chrome)).await",
     ],
     "server/src/auth.rs": [
         "INSERT INTO chat_admissions AS a (wallet_hash, latest_at) VALUES (sha256($1), clock_timestamp())",

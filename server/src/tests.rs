@@ -118,7 +118,7 @@ async fn mcp(Json(v): Json<Value>) -> String {
         }
         "coffer_quote_swap" if a["amount"] == "2" => json!({"tokenIn":{"mint":"forged"}}),
         "coffer_quote_swap" => {
-            json!({"tokenIn":{"mint":a["tokenIn"],"amount":a["amount"]},"tokenOut":{"mint":a["tokenOut"]},"slippageBps":50,"expectedOut":"5.45","minReceived":"5.4"})
+            json!({"tokenIn":{"mint":a["tokenIn"],"amount":a["amount"]},"tokenOut":{"mint":a["tokenOut"]},"slippageBps":50,"expectedOut":"5.45","minReceived":"5.42275"})
         }
         "coffer_search_tokens" => {
             if a["query"] == "dup" {
@@ -224,7 +224,7 @@ fn avax_result(body: &Value) -> Value {
 async fn services() -> Services {
     let router=Router::new().route("/avax",post(avax_fixture)).route("/rpc",post(rpc)).route("/mcp",post(mcp)).route("/model",post(inference))
       .route("/api/chat",post(inference)).route("/api/tags",get(||async{Json(json!({"models":[{"name":"local:latest"}]}))}))
-      .route("/order",get(||async{Json(json!({"inputMint":SOL,"outputMint":USDC,"inAmount":"100000000","outAmount":"5400000","otherAmountThreshold":"5300000"}))}))
+      .route("/order",get(||async{Json(json!({"inputMint":SOL,"outputMint":USDC,"inAmount":"100000000","outAmount":"5400000","otherAmountThreshold":"5373000"}))}))
       .route("/kamino-market/{market}/users/{wallet}/obligations",get(|axum::extract::Path((market,wallet)):axum::extract::Path<(String,String)>|async move{
           if wallet==public(4).to_string(){return Json(json!([{}]))}
           Json(json!([{"state":{"owner":wallet,"lendingMarket":market,"depositedValueSf":(2u128<<60).to_string()}}]))
@@ -1142,6 +1142,7 @@ mod resilience {
                 "2" => quote["slippageBps"] = json!(100),
                 "3" => quote["tokenIn"]["amount"] = json!("0.01"),
                 "4" => quote["minReceived"] = json!("101"),
+                "5" => quote["minReceived"] = json!("99.499999"),
                 _ => unreachable!(),
             }
             tool_result(quote)
@@ -1160,7 +1161,7 @@ mod resilience {
         .await;
         s.mcp_url = format!("{base}/coffer");
         s.jupiter_url = format!("{base}/order/{USDC}");
-        for amount in 1..=4 {
+        for amount in 1..=5 {
             let text = format!("Quote {amount} SOL to USDC");
             let (answer, plan, action) = s
                 .respond(&public(1), &text, &Default::default(), None)

@@ -2,6 +2,10 @@
 
 Use a dedicated x86-64 Ubuntu 26.04 host with Docker Engine, Compose v2.40 or newer, Nginx, Certbot, UFW, Python 3, PyJWT, cryptography, Gunicorn 25.1+ and sudo. The release host needs no GitHub token, Git checkout or Rust compiler. See [the wallet guide](../README.md) for local launch and [inference rates](INFERENCE.md) for model selection.
 
+## Presentation limits
+
+Set `WAILLET_DEMO_LIMITS=1` in the root-owned `/etc/waillet/.env` and recreate the API via the release procedure to allow one wallet chat turn every ten seconds. Restore `0` for two turns per rolling minute. Confirm the selected value on the running API. The [wallet limits](../SPEC.md#throttling) retain concurrency and per-day caps. The [public FAQ](../SPEC.md#faq-limits-and-failures) always uses its independent 5-second, 60/hour per-IP and 50/minute global limits.
+
 ## First install
 
 1. Configure a non-password SSH login and verify it in a second session. Allow that SSH port in UFW with IPv6 filtering, deny other incoming traffic by default, then enable the firewall. Install security updates. On a 1 GB host provide swap. Keep the application and receiver on loopback.

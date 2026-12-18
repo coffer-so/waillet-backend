@@ -110,8 +110,10 @@ Use `https://waillet-be.coffer.so` in production or `http://127.0.0.1:8787` for 
 | `POST /v1/challenge` | None | Address and device | `200`, nonce |
 | `POST /v1/login` | None | Signed challenge | `200`, token, session and history |
 | `GET /v1/wallet` | Bearer | None | `200`, Solana mainnet balances |
-| `POST /v1/chat` | Bearer | Session and question | `200`, session, answer, suggestions and nullable proposal fields |
+| `POST /v1/chat` | Bearer | Session and message or wallet-open event | `200`, session, answer, suggestions, nullable proposal fields and optional UI |
 | `POST /v1/reset` | Bearer | None required | `200`, replacement session |
+
+For the Chrome extension follow the [Wallet UI v1 guide](docs/WALLET_UI.md) and [response schema](docs/wallet-ui.schema.json). Send `uiVersion: 1` to opt in on each turn. The `wallet_open` event takes `storageVersion: 1` and no message. It returns portfolio, positions, price changes and opportunities without spending a chat turn. The message examples below use the original contract unless indicated.
 
 Send UTF-8 JSON with `Content-Type: application/json` for challenge, login and chat. The 4,096-byte limit includes the entire serialized body, including JSON escapes. Send only the documented fields. These three request objects reject unknown or duplicate fields. All request fields are required unless marked optional. JSON examples below show the body before and after each request. Addresses, balances and identifiers are synthetic. `<token>` stands for the JWT returned at login.
 
@@ -135,7 +137,7 @@ All three examples have an empty body. Health checks that the process answers. R
 
 ## Public Coffer FAQ
 
-`POST /v1/coffer/faq` takes one standalone question about Coffer on Solana. No login, API key, wallet address, session, cookie, query string or content encoding is needed. Send only the `question` string in a UTF-8 JSON object. The serialized body limit is 2,048 bytes. The question must contain non-whitespace text and at most 320 Unicode scalar values, including surrounding whitespace. Keep secrets and personal data out of the question.
+`POST /v1/coffer/faq` takes one standalone question about Coffer on Solana. No login, API key, wallet address, session, cookie, query string or content encoding is needed. Send only the `question` string in a UTF-8 JSON object. The serialized body limit is 8,192 bytes. The question must contain non-whitespace text and at most 600 Unicode scalar values, including surrounding whitespace. Keep secrets and personal data out of the question.
 
 ```json
 {"question":"What does a Coffer LP token represent?"}
@@ -151,7 +153,7 @@ The server returns one plain-text paragraph of at most 800 Unicode scalar values
 
 ### Call from the website
 
-Run this example on `https://coffer.so` or `https://www.coffer.so`. It uses the same production URL as the [curl example](README.md#ask-the-public-coffer-faq). Wait at least 60 seconds between tests from the same IP.
+Run this example on `https://coffer.so` or `https://www.coffer.so`. It uses the same production URL as the [curl example](README.md#ask-the-public-coffer-faq). Allow 5 seconds between admissions from the same IP. A longer wait may apply if other quotas are exhausted.
 
 ```js
 async function askCoffer(question) {
@@ -163,7 +165,7 @@ async function askCoffer(question) {
     body: JSON.stringify({question})
   });
   if (response.status === 429) {
-    const delay = response.headers.get("Retry-After") || "60";
+    const delay = response.headers.get("Retry-After") || "5";
     throw new Error("FAQ limit reached. Wait at least " + delay + " seconds.");
   }
   if (!response.ok) throw new Error("FAQ request failed with HTTP " + response.status);
@@ -179,16 +181,18 @@ Use an element with `id="faq-answer"`. Only those two exact browser origins are 
 
 ### FAQ limits and failures
 
-- PostgreSQL admits one POST per canonical IP address and 50 overall in a rolling 60-second window across processes and restarts. Clients sharing a public IP share its quota. Each Rust process handles up to four FAQ requests concurrently. Nginx independently limits each IP to five requests per second, burst eight, and four concurrent connections.
-- Admission precedes body parsing and content checks. An admitted POST uses both slots even if later rejected, disconnected or timed out. Preflights, disallowed origins and requests rejected before admission, including at the edge, do not consume those database slots.
-- Invalid, extra or duplicate fields, malformed JSON, sensitive input and rejected instructions return `400`. A body over the limit returns `413`. An unsupported content type returns `415`. The application returns `429` with `Retry-After: 60` for capacity, quota or token budget exhaustion. Respect the header and avoid automatic retries.
+- PostgreSQL enforces 5 seconds between admissions per canonical IP, at most 60 admissions per IP per rolling hour and 50 overall per rolling minute. These limits span processes and restarts. Clients sharing a public IP share its quota. Each Rust process handles up to four FAQ requests concurrently. Nginx independently limits each IP to five requests per second, burst eight, and four concurrent connections.
+- Admission precedes body parsing and content checks. An admitted POST counts toward all three limits even if later rejected, disconnected or timed out. Preflights, disallowed origins and requests rejected before admission, including at the edge, do not consume those database slots.
+- Invalid, extra or duplicate fields, malformed JSON, sensitive input and rejected instructions return `400`. A body over the limit returns `413`. An unsupported content type returns `415`. For a rate rejection the application returns `429` with `Retry-After` equal to the longest remaining wait, rounded up to seconds. For a daily token refusal it reports seconds until midnight UTC. The FAQ uses `503` for concurrent capacity or edge flood protection. Respect the header and avoid automatic retries.
 - Admission does not guarantee inference or an answer. One request can make at most one model call, with a requested limit of 220 output tokens, the shared daily token allowance and a 25-second overall deadline. An FAQ reservation must keep combined usage and outstanding reservations within 75% of the daily token allowance. The last 25% is reserved for authenticated users. An invalid provider response can return `502`, storage failure `503` and timeout `504`. The [edge guide](deploy/edge/README.md#public-coffer-faq) covers Nginx installation and preflight checks.
 
 ### FAQ knowledge and privacy
 
-Rust retrieves up to three excerpts from the bundled Coffer SDK interface index using identifiers and multilingual topic aliases. This local retrieval augments the model prompt. Two fixed, read-only MCP calls run in parallel with a three-second timeout each. `coffer_get_overview` supplies validated mainnet metrics and program IDs. `coffer_search_tokens` requests up to 100 tokens. The backend selects up to three exact, unambiguous ticker or mint matches from a complete result. The question never becomes an MCP argument. Missing data stays unknown. The SDK snapshot alone cannot establish current on-chain state.
+Both wallet chat and FAQ search the [shared, versioned reference](tools/knowledge/README.md). See the [source manifest and gaps](server/knowledge/sources/coverage.json). The public scope covers Coffer on Solana, including direct comparisons with Meteora. Wallet-only protocols and personal positions are outside this scope. For supported metric requests the server can query Coffer MCP pool data and the official Meteora DLMM API. Read the timestamp, pool identity, assets and period with each metric. A Coffer basket can contain more assets than the selected pair. Missing metrics remain unknown.
 
-The backend creates no conversation and saves no FAQ questions or answers in chat history. PostgreSQL records a SHA-256 digest of the canonical IP and an admission time for throttling. Expired records are eligible for cleanup after 60 seconds. Aggregate model usage and operational telemetry still apply. The selected model provider receives the question and public context without wallet history or a session identifier. Provider retention policies apply.
+Rust also retrieves up to three excerpts from the bundled Coffer SDK interface index using identifiers and multilingual topic aliases. This local retrieval augments the model prompt. Two baseline, read-only MCP calls run in parallel with a three-second timeout each. `coffer_get_overview` supplies validated mainnet metrics and program IDs. `coffer_search_tokens` requests up to 100 tokens. The backend selects up to three exact, unambiguous ticker or mint matches from a complete result. The question never becomes an MCP argument. Missing data stays unknown. The SDK snapshot alone cannot establish current on-chain state.
+
+The backend creates no conversation and saves no FAQ questions or answers in chat history. PostgreSQL records a SHA-256 digest of the canonical IP and an admission time for throttling. Expired FAQ records are eligible for cleanup after one hour. Aggregate model usage and operational telemetry still apply. The selected model provider receives the question and public context without wallet history or a session identifier. Provider retention policies apply.
 
 ## Sign in with a Solana wallet
 
@@ -335,7 +339,7 @@ Example Avalanche request and illustrative `200 OK` explanation.
 }
 ```
 
-All five keys are present. `session` echoes the request UUID. Render `answer` as plain text. Model answers are trimmed and truncated to 1,800 Unicode scalar values. Deterministic replies can have different lengths. `plan` can hold an unsigned Solana transfer, an Avalanche transaction request or null. `action` is null or one of `"coffer"`, `"jupiter"`, `"kamino"` and `"avalanche"`. An Avalanche plan also has `action: "avalanche"` for wallet compatibility. Validate the plan kind against the selected chain and original input. A successful response never authorizes signing or confirms a broadcast.
+All five keys are present in the legacy contract. `session` echoes the request UUID. Render `answer` as plain text. Model answers are trimmed and truncated to 1,800 Unicode scalar values. Deterministic replies can have different lengths. `plan` can hold an unsigned Solana transfer, an Avalanche transaction request or null. `action` is null or one of `"coffer"`, `"jupiter"`, `"kamino"` and `"avalanche"`. For the unversioned Chrome extension the edge passes a presentation hint. The server omits Avalanche plans because that client treats any plan as a Solana transfer. See the [extension integration](docs/WALLET_UI.md#extension-integration) for local handoffs and UI v1 negotiation. An Avalanche plan, when present, also has `action: "avalanche"` for wallet compatibility. Validate the plan kind against the selected chain and original input. A successful response never authorizes signing or confirms a broadcast.
 
 `suggestions` contains zero to three editable examples. Each has a `command` string and a `demo` boolean. Clicking a suggestion in the playground fills the input. The user must submit it separately. Never derive a plan from an answer, auto-submit a suggestion, or treat it as approval. Discard old suggestions when starting another turn, changing wallet, chain or address, or resetting the chat. Older servers may omit this field.
 
@@ -375,18 +379,18 @@ Branch on HTTP status first. Application errors carry a numeric `error` equal to
 
 ### Throttling
 
-**One verified Solana address gets at most two admitted chat turns in a rolling 60-second window.** PostgreSQL serializes admission for that address across devices, JWTs, resets, networks, chains and restarts. A provider failure still consumes a turn. Invalid text and a stale session do not use this durable allowance. The clock comes from the database. A third turn can enter when the older admission is at least 60 seconds old. The backend never receives the recovery phrase and cannot link different addresses derived from one phrase.
+With `WAILLET_DEMO_LIMITS=1`, one verified Solana address gets one chat turn every 10 seconds. In the default profile (`0`), each address gets at most two admitted chat turns in a rolling 60-second window. PostgreSQL serializes admission for that address across devices, JWTs, resets, networks, chains and restarts. A provider failure still consumes a turn. Invalid text and a stale session do not use this durable allowance. The clock comes from the database. In the default profile a third turn can enter when the older admission is at least 60 seconds old. The backend never receives the recovery phrase and cannot link different addresses derived from one phrase.
 
 The [FAQ limits](#faq-limits-and-failures) are separate. The following additional wallet limits apply per Rust process over rolling windows. Each row shares one pool across its listed endpoints.
 
 | Endpoints | Concurrent | All clients per 60 s / 24 h | Matching clients per 60 s / 24 h |
 | --- | ---: | ---: | ---: |
-| Challenge, login, reset and wallet | 8 | 120 / — | 30 / — per network |
-| Chat, including deterministic commands | 2 | 20 / 1,000 | 5 / 30 matching network **or** Solana address |
+| Challenge, login, reset, wallet and wallet_open | 8 | 120 / — | 30 / — per network |
+| Chat, including deterministic commands | 2 | 20 / 1,000 | 5 / 30 by default or 18 / 300 in demo mode, matching network **or** Solana address |
 
 A network is one IPv4 address or one IPv6 /64. For chat, the server counts the union of matching network and wallet requests once each. Multiple devices and chains can share limits. Only these additional counters reset on restart. Session conflicts can consume this coarse allowance. For wallet requests, the supplied production proxy also limits each IP to 5 requests/second with a burst of 12 and 12 concurrent connections.
 
-Application `429` responses set `Retry-After: 60`. A daily limit can last longer. Inference also uses a persistent service-wide token allowance per UTC day. Missing usage can keep a reservation until midnight UTC. Deterministic commands use request quota without consuming model tokens.
+A `wallet_open` event has a separate 10-second cooldown per address and chain per process. Wallet cooldown responses set `Retry-After: 10`. Other wallet throttles may set `Retry-After: 60`. A daily limit can last longer. Inference also uses a persistent service-wide token allowance per UTC day. Missing usage can keep a reservation until midnight UTC. Deterministic commands use request quota without consuming model tokens.
 
 ## Privacy and retention
 
@@ -431,17 +435,17 @@ The default Kamino market is `7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF`. A d
 
 Only SOL → USDC and USDC → SOL are accepted. SOL uses the wrapped SOL mint `So11111111111111111111111111111111111111112` with 9 decimals for quotes. USDC uses `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` with 6 decimals. Unsupported pairs or invalid syntax return usage help.
 
-Both sources run concurrently with a requested slippage of 50 basis points. A failed or inconsistent source displays `unavailable` independently. Both require positive amounts and a minimum output no greater than the expected output.
+Both sources run concurrently with a requested slippage of 50 basis points. A failed or inconsistent source displays `unavailable` independently. Both require positive amounts. In raw output units the minimum must lie between floor(expected × 9950 / 10000) and expected, inclusive.
 
 - Coffer calls `coffer_quote_swap` with the human decimal `amount`, `tokenIn` and `tokenOut` mint strings and `slippageBps: 50`. It verifies both returned mints, the input amount after scaling and the echoed slippage. It parses `expectedOut` and `minReceived` as decimal strings in output display units.
-- Jupiter calls `GET https://api.jup.ag/swap/v2/order` with `inputMint`, `outputMint`, base-unit `amount` and `slippageBps=50`. It checks both mints and the exact `inAmount`. It consumes `outAmount` and `otherAmountThreshold` as raw integer strings. The adapter sends no Jupiter API key and does not check echoed slippage or use transaction bytes from the order.
+- Jupiter calls `GET https://api.jup.ag/swap/v2/order` with `inputMint`, `outputMint`, base-unit `amount` and `slippageBps=50`. It checks both mints and the exact `inAmount`. It consumes `outAmount` and `otherAmountThreshold` as raw integer strings. The adapter sends no Jupiter API key and checks echoed slippage when present. It discards transaction bytes from the order.
 
 Example response to `Quote 0.1 SOL to USDC` using fixture prices
 
 ```json
 {
   "session":"7df217dc-d131-4f34-8148-6abc3ae50000",
-  "answer":"Mainnet · quote only · 0.1 SOL\nCoffer — 5.45 USDC (min 5.4)\nJupiter — 5.4 USDC (min 5.3)",
+  "answer":"Mainnet · quote only · 0.1 SOL\nCoffer — 5.45 USDC (min 5.42275)\nJupiter — 5.4 USDC (min 5.373)",
   "plan":null,
   "action":null,
   "suggestions":[]
@@ -488,7 +492,7 @@ Response
 }
 ```
 
-`chain` defaults to `solana`, which requires an absent or null `evm_address`. The exact chain value `avalanche` requires lowercase `0x` followed by 40 hexadecimal digits. This is a format check only. The server verifies neither EVM ownership nor the address checksum. Avalanche uses the same Solana-authenticated session, with `[Avalanche] ` prefixed to saved questions. Other Avalanche questions reach the model with the supplied public address and available C-Chain data. The zero address skips the refresh and provides no balance evidence.
+`chain` defaults to `solana`, which requires an absent or null `evm_address`. The exact chain value `avalanche` requires lowercase `0x` followed by 40 hexadecimal digits. This is a format check only. The server verifies neither EVM ownership nor the address checksum. Avalanche uses the same Solana-authenticated session, with `[Avalanche] ` prefixed to saved questions. Other Avalanche questions reach the model with the supplied public address and available C-Chain data. UI v1 rejects the zero address with HTTP 400 for both messages and wallet-open events. The legacy zero address skips the refresh and provides no balance evidence.
 
 With a nonzero public EVM address, `Balance` and `Positions` return text with the block number and null proposal fields. Each query verifies [C-Chain mainnet](https://build.avax.network/docs/rpcs/c-chain) ID 43114, obtains one block number and pins subsequent reads to that block. The endpoint defaults to `https://api.avax.network/ext/bc/C/rpc`. Individual RPC replies are limited to 2,048 bytes and the wallet refresh batch to 4,096 bytes. Invalid addresses give 400 and failed upstream validation gives 502. No RPC method, contract address or arbitrary calldata can be supplied through the chat.
 
@@ -514,7 +518,9 @@ For [Aave V3](https://github.com/aave-dao/aave-v3-origin/blob/main/src/contracts
 
 ## Unsigned Solana transfer plans
 
-Only Solana `Send <amount> <asset> [to] <recipient>` and `Transfer <amount> <asset> [to] <recipient>` can produce a plan. The asset must be `SOL` or a full classic SPL mint. A ticker such as `USDC` does not resolve here. The recipient must be a nonzero, on-curve Solana public key distinct from the sender. Supply the recipient wallet owner, never an ATA.
+For [UI v1 native and token transfers on both chains](docs/WALLET_UI.md#transaction-verification), see the additional fields, allowed extensions and verification rules in the wallet guide. The following section describes the legacy Solana plan.
+
+In the legacy Solana interface only `Send <amount> <asset> [to] <recipient>` and `Transfer <amount> <asset> [to] <recipient>` can produce a plan. The asset must be `SOL` or a full classic SPL mint. A ticker such as `USDC` does not resolve here. The recipient must be a nonzero, on-curve Solana public key distinct from the sender. Supply the recipient wallet owner, never an ATA.
 
 Amounts for transfers and quotes use ASCII digits, an integer part and an optional nonempty fractional part. No signs, exponent, rounding or excess precision are accepted. The scaled amount must fit a positive `u64` and the conversion supports at most 19 decimals. Invalid transfer syntax or failed transfer eligibility checks return usage help with null proposal fields. Failed RPC requests and inconsistent decimal metadata can return HTTP 502.
 
@@ -546,8 +552,8 @@ Example response to `Send 0.1 SOL to 9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWB
 - `id` is a new UUIDv4. It has no server-side approval or lookup endpoint. `network` is always `mainnet`. `sender` is the authenticated wallet, the fee payer and the sole required signer.
 - `amount` and `fee` are decimal strings in asset base units and lamports respectively. `decimals` is a JSON integer. `lastValidBlockHeight` is a JSON unsigned integer from `getLatestBlockhash`, measured in block height. `getFeeForMessage` supplies the estimated fee. Both use `confirmed` commitment.
 - `message` is standard Base64 of a serialized legacy Solana **message** with a recent blockhash, one instruction and no signatures. Do not deserialize it as a signed transaction. The wallet must obtain a fresh plan when the blockhash expires.
-- **SOL** uses nine decimals, three distinct message keys and a System Program transfer. Its instruction data is little-endian `u32(2)` followed by the little-endian `u64` lamport amount. `mint`, `source` and `destination` are null. The backend does not check available SOL or fee coverage.
-- **Classic SPL** uses five distinct message keys. `mint` holds the token mint. `source` and `destination` hold the sender and recipient ATAs. The server derives both, requests them together with `getMultipleAccounts` at `confirmed` commitment, and checks program, owners, mint, initialized state, matching decimals and sufficient source ATA balance. The sole instruction is `TransferChecked` with accounts in source, mint, destination, sender order. Data is byte `12`, the little-endian `u64` amount and one decimals byte. The server creates no ATA and builds no Token-2022, multisigner or ancillary instructions.
+- **SOL** uses nine decimals, three distinct message keys and a System Program transfer. Its instruction data is little-endian `u32(2)` followed by the little-endian `u64` lamport amount. `mint`, `source` and `destination` are null. The backend checks available SOL, the RPC fee for this message, rent requirements and blockhash lifetime. Recheck funds, fees and expiry locally.
+- **Classic SPL** uses five distinct message keys. `mint` holds the token mint. `source` and `destination` hold the sender and recipient ATAs. The server derives both, requests them together with `getMultipleAccounts` at `confirmed` commitment, and checks program, owners, mint, initialized state, matching decimals and sufficient source ATA balance. The sole instruction is `TransferChecked` with accounts in source, mint, destination, sender order. Data is byte `12`, the little-endian `u64` amount and one decimals byte. The legacy response excludes ATA creation, Token-2022 and ancillary instructions.
 
 ### Wallet approval boundary
 
@@ -612,7 +618,7 @@ Valid counts are nonnegative integers. Settlement releases the hold, decrements 
 
 ## Storage lifecycle
 
-Startup applies `server/schema.sql` through `DATABASE_URL` using a pool of six connections with a four-second acquisition timeout. Compose persists PostgreSQL data in a named volume and uses a private Unix socket. `./waillet stop` preserves data. The live schema contains expiring challenges, chats, chat admissions and aggregate model usage. Admissions store a pseudonymous SHA-256 digest of the address and two timestamps. Cleanup removes the row after the latest admission has aged 60 seconds. A sweep runs at startup and then sleeps 60 seconds between passes. It deletes expired challenges and chats. Usage rows have no automatic expiry.
+Startup applies `server/schema.sql` through `DATABASE_URL` using a pool of six connections with a four-second acquisition timeout. Compose persists PostgreSQL data in a named volume and uses a private Unix socket. `./waillet stop` preserves data. The live schema contains expiring challenges, chats, chat admissions, anonymous FAQ events and aggregate model usage. Chat admissions store a pseudonymous SHA-256 digest of the address and two timestamps. Cleanup removes the row after the latest admission has aged 60 seconds. A sweep runs at startup and then sleeps 60 seconds between passes. It deletes expired challenges and chats. Usage rows have no automatic expiry.
 
 Each Solana address and device share one history across chains. Login, session lookup and successful saves renew a 24-hour expiry. Reset or expiry replaces the session ID and clears history. Saves require the same unexpired session and revision, then advance the revision. Late or concurrent stale writes return 409. JSONB retains the last six question/answer pairs, including deterministic responses. Avalanche questions receive the prefix `[Avalanche] `. Plans, actions and suggestions are omitted. Restart invalidates login tokens but preserves unexpired conversations. Reset cannot erase earlier WAL, backups or provider copies.
 

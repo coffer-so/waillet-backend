@@ -22,9 +22,13 @@ Both readiness probes should return 204. Port 443 admits the [Cloudflare origin 
 
 Cloudflare shares its source ranges across customers. The allowlist cannot authenticate a specific zone. Consider a zone-specific client certificate for authenticated origin pulls. Review [IPv4](https://www.cloudflare.com/ips-v4) and [IPv6](https://www.cloudflare.com/ips-v6) against `cloudflare.txt` when Cloudflare changes the list. Update that file, rerun the installer, then remove retired Waillet rules from UFW after checking ownership. The installer never resets the firewall.
 
+## Wallet chat compatibility
+
+Only for POST /v1/chat, an exact Chrome extension origin selects a fixed `X-Waillet-Client: chrome` presentation hint. Nginx discards any client-supplied hint and omits the extension ID. The hint cannot authenticate a wallet or change quota. It keeps unversioned EVM plans away from the legacy Solana decoder. See [the wallet guide](../../docs/WALLET_UI.md#extension-integration) for v1.
+
 ## Public Coffer FAQ
 
-Only `POST /v1/coffer/faq` and its `OPTIONS` preflight reach the FAQ handler. Nginx strips credentials, replaces the client IP and forwards the browser's origin and preflight fields. Rust checks the origin and enforces a rolling limit of one accepted request per IP and 50 overall in 60 seconds. Separate edge flood controls protect this route without consuming wallet API capacity.
+Only `POST /v1/coffer/faq` and its `OPTIONS` preflight reach the FAQ handler. Nginx strips credentials, replaces the client IP and forwards the browser's origin and preflight fields. Rust checks the origin and enforces 5 seconds between requests per IP, 60 per IP per rolling hour and 50 overall per rolling minute. The FAQ alone accepts 8,192-byte JSON bodies and up to 600 Unicode characters. It exposes the remaining wait in `Retry-After` to allowed origins on 429. Edge flood control returns 503. Separate edge flood controls protect this route without consuming wallet API capacity.
 
 After updating the reviewed files on an existing HTTPS host, run the following from `/opt/waillet` as root. The command renders the TLS configuration, tests it and reloads Nginx. It restores the previous configuration on validation or reload failure. It does not request certificates or change firewall rules.
 

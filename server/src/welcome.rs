@@ -32,10 +32,7 @@ pub(super) async fn open(s: &App, ip: IpAddr, c: auth::Claims, q: Open) -> Reply
         Some("ru") => true,
         _ => return Err(Failure::Invalid),
     };
-    let evm = active_account(q.chain.as_deref(), q.evm_address.as_deref())?;
-    if evm.is_some_and(|x| x[2..].bytes().all(|b| b == b'0')) {
-        return Err(Failure::Invalid);
-    }
+    let evm = active_account(q.chain.as_deref(), q.evm_address.as_deref(), true)?;
     let _slot = s.memory.reserve(ip, None)?;
     s.store.check_session(&c, q.session).await?;
     s.memory.admit_open(&c.sub, evm.is_some())?;
