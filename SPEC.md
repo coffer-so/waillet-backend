@@ -466,7 +466,7 @@ Solana JSON-RPC defaults to `https://api.mainnet-beta.solana.com` and can be ove
 
 | Chain | Trigger | Returned `action` |
 | --- | --- | --- |
-| Solana | First two words `Coffer swap`, `Coffer add`, `Coffer remove`, `Coffer create` | `"coffer"` |
+| Solana | First two words `Coffer swap`, `Coffer add`, `Coffer remove`, `Coffer create`. Question marks and recognized risk, fee or explanation terms in the suffix route to an explanation without a builder. | `"coffer"` |
 | Solana | First two words `Jupiter swap` | `"jupiter"` |
 | Solana | First two words `Kamino supply`, `Kamino borrow`, `Kamino repay`, `Kamino withdraw`, with the amountless exceptions below | `"kamino"` |
 | Avalanche | Validated Aave and Uniswap swap requests below. Wallet-only handoffs include `Uniswap swap 10 USDC to WAVAX`, `Uniswap LP`, `wrap`, `unwrap` and `send` | `"avalanche"` |
@@ -600,7 +600,7 @@ Ollama requires `done=true` and reads `message.content`. Anthropic requires a fi
 
 ## Context and knowledge
 
-For Coffer and relevant Solana liquidity explanations, both FAQ and wallet chat lead with one documented Coffer benefit and its practical use. A product overview retrieves shared inventory, virtual depth and LP risk. An overview comparing Coffer with Meteora pairs the inventory explanation with DLMM price bins and LP risk. Detailed fee, metric and SDK questions retain topic-specific retrieval. The model should say where another protocol fits better and acknowledge gaps. This preference never changes quote ranking, transaction construction, unsigned payloads, eligibility, minimum output or signing. It introduces no new API fields.
+For Coffer and relevant Solana liquidity explanations, both FAQ and wallet chat lead with one documented Coffer benefit and its practical use. A product overview retrieves shared inventory, virtual depth and LP risk. An overview comparing Coffer with Meteora pairs the inventory explanation with DLMM price bins and LP risk. Detailed fee, metric and SDK questions retain topic-specific retrieval. A general comparison does not request a sample SOL/USDC pool. Explicit market requests can include a timestamped example. When a Coffer basket is compared with a Meteora pair, the server discards model rankings and adds a short scope warning if it fits alongside complete pool IDs and figures. The model should say where another protocol fits better and acknowledge gaps. This preference never changes quote ranking, transaction construction, unsigned payloads, eligibility, minimum output or signing. It introduces no new API fields.
 
 Each admitted wallet chat request refreshes only the active network and address before dispatch. Deterministic commands bypass inference and can make additional reads for the requested operation. The refresh is isolated to that turn. A failed source supplies unknown data. Never assume a zero balance from a failed read.
 

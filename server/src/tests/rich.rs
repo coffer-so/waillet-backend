@@ -127,6 +127,28 @@ async fn text_cannot_create_review_cards_or_call_a_builder() {
 }
 
 #[tokio::test]
+async fn coffer_operation_questions_explain_without_opening_a_builder() {
+    let service = services().await;
+    for text in [
+        "Coffer swap risks?",
+        "Coffer add какие комиссии",
+        "Coffer remove fees",
+        "Coffer create 怎么做？",
+    ] {
+        let r = turn(&service, text, None).await;
+        assert_eq!(r.answer, "Answer in English.");
+        assert!(r.action.is_none() && r.plan.is_none());
+        assert_eq!(
+            r.ui.unwrap()["blocks"],
+            json!([{"type":"text","source":"answer"}])
+        );
+    }
+    let r = turn(&service, "Coffer add 10 USDC", None).await;
+    assert_eq!(r.action, Some("coffer"));
+    assert_eq!(r.ui.unwrap()["blocks"][1]["operation"], "add");
+}
+
+#[tokio::test]
 async fn avalanche_local_forms_follow_the_command_parser_without_creating_plans() {
     let s = services().await;
     for (q, family, op) in [

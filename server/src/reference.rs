@@ -307,11 +307,24 @@ impl Index {
         }
         // Only explicit product overviews qualify. Preserve topical and
         // technical ranking, including when FAQ scope later narrows names.
+        const OVERVIEW_WORDS: &str = "
+            what is a an the how does work works why choose use explain compare vs versus or
+            and between difference differences from to better than advantages benefits
+            architecture pools pool lp liquidity solana dlmm lmmm
+            что это такое как работает устроен зачем почему чем лучше отличается от разница
+            между и или сравни сравнить преимущества плюсы архитектура пул пулы на солане";
+        const COMPARISON_WORDS: &str = "
+            makes different would i instead of в чём перед интереснее для ликвидность";
+        let comparison = names.contains(&"Meteora");
         let overview = names.contains(&"Coffer")
             && names.iter().all(|n| matches!(*n, "Coffer" | "Meteora"))
             && tokens.iter().all(|word| {
                 protocol(word).is_some()
-                    || "what is a an the how does work works why choose use explain compare vs versus or and between difference differences from to better than advantages benefits architecture pools pool lp liquidity solana dlmm lmmm что это такое как работает устроен зачем почему чем лучше отличается от разница между и или сравни сравнить преимущества плюсы архитектура пул пулы на солане".split_ascii_whitespace().any(|w| w == *word)
+                    || OVERVIEW_WORDS.split_ascii_whitespace().any(|w| w == *word)
+                    || comparison
+                        && COMPARISON_WORDS
+                            .split_ascii_whitespace()
+                            .any(|w| w == *word)
             });
         if public {
             let coffer = names.contains(&"Coffer");
@@ -341,7 +354,7 @@ impl Index {
         if overview && !technical {
             // Reserve one slot for LP risk. Keep the comparison specific to
             // DLMM and use the same source guards and byte budget as search.
-            let second = if names.contains(&"Meteora") {
+            let second = if comparison {
                 "https://docs.meteora.ag/core-products/dlmm/what-is-dlmm"
             } else {
                 "https://docs.coffer.so/overview/virtual-liquidity"
@@ -612,6 +625,14 @@ mod tests {
                 ("Как работает Коффер?", "actual inventory"),
                 ("Compare Coffer vs Meteora", "discrete price bins"),
                 ("Чем Коффер лучше Метеоры?", "Meteora DLMM"),
+                (
+                    "Сравни Coffer и Meteora. Как работает ликвидность?",
+                    "Meteora DLMM",
+                ),
+                ("В чём преимущества Coffer перед Meteora?", "Meteora DLMM"),
+                ("What makes Coffer different from Meteora?", "Meteora DLMM"),
+                ("Why would I use Coffer instead of Meteora?", "Meteora DLMM"),
+                ("Чем Coffer интереснее Meteora для LP?", "Meteora DLMM"),
             ] {
                 let rows = retrieve(question, public);
                 assert!(rows[0]["text"]
@@ -631,6 +652,21 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("fees"));
+            for (question, section) in [
+                ("Сравни Coffer и Meteora. Какие комиссии?", "fees"),
+                (
+                    "What makes Coffer different from Meteora? LP risks",
+                    "LP Risks",
+                ),
+            ] {
+                assert!(
+                    retrieve(question, public)[0]["section"]
+                        .as_str()
+                        .unwrap()
+                        .contains(section),
+                    "{question}"
+                );
+            }
             assert!(!retrieve("Coffer SDK", public)
                 .to_string()
                 .contains("worse off"));

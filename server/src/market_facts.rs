@@ -81,7 +81,12 @@ fn request(text: &str) -> Option<Request<'_>> {
         "fee",
         "yield",
         "volume",
-        "liquidity",
+        "earns",
+        "earnings",
+        "returns",
+        "how much liquidity",
+        "deeper liquidity",
+        "more liquidity",
         "stats",
         "metrics",
         "numbers",
@@ -92,7 +97,9 @@ fn request(text: &str) -> Option<Request<'_>> {
         "оборот",
         "объем",
         "объём",
-        "ликвидност",
+        "заработ",
+        "сколько ликвидност",
+        "больше ликвидност",
         "статистик",
     ]
     .iter()
@@ -135,6 +142,11 @@ fn request(text: &str) -> Option<Request<'_>> {
     }
     mints.sort_by_key(|mint| MINTS.iter().position(|(_, key)| key == mint));
     let example = mints.is_empty() && pool.is_none();
+    // A product comparison is not a request for an arbitrary SOL/USDC
+    // example. Leave qualitative questions to the documentation path.
+    if example && !metric {
+        return None;
+    }
     let pair = match mints.as_slice() {
         [] if pool.is_some() => None,
         [] => Some([SOL, USDC]),
@@ -473,6 +485,10 @@ mod tests {
         let (s, calls) = fixture(basket(), vec![pair()]).await;
         for text in [
             "what is Coffer",
+            "Coffer vs Meteora",
+            "How does liquidity work on Coffer vs Meteora?",
+            "Чем Коффер лучше Метеоры?",
+            "Сравни Coffer и Meteora. Как работает ликвидность?",
             "How do I open a pool?",
             "show wallet TVL",
             "Coffer APY",
@@ -503,7 +519,7 @@ mod tests {
     async fn precise_selection_examples_and_explicit_pool_ids() {
         for text in [
             "сравни кофер и метеору по доходности и TVL",
-            "Coffer vs Meteora",
+            "Coffer vs Meteora, current TVL",
             "Which earns more, Coffer or Meteora?",
             "What makes Coffer different from Meteora? Use real numbers.",
             "Compare Coffer vs Meteora side by side, with current fees, TVL and 24h volume.",

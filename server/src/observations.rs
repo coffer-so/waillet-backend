@@ -155,8 +155,18 @@ pub(crate) fn with_metrics(question: &str, answer: &str, facts: &Value, max: usi
         && facts["coffer"]["assets"]
             .as_array()
             .is_some_and(|a| a.len() > 2);
-    if !unlike_pools
-        && !answer.is_empty()
+    // Never rank unlike APYs. Only use trusted explanatory copy for this
+    // case and retain all complete figures and pool IDs ahead of the copy.
+    let answer = if unlike_pools {
+        if ru {
+            "В Coffer одна LP-позиция охватывает несколько пар. В Meteora DLMM можно выбрать ценовой диапазон для пары. Риски разные, поэтому APY напрямую несопоставимы."
+        } else {
+            "One Coffer LP position covers multiple pairs. Meteora DLMM lets LPs choose a price range for a pair. The risks differ, so the APYs are not directly comparable."
+        }
+    } else {
+        answer
+    };
+    if !answer.is_empty()
         && !answer
             .chars()
             .any(|c| c.is_ascii_digit() || matches!(c, '%' | '$'))
@@ -250,6 +260,13 @@ mod tests {
                 assert!(text.contains(&format!("Coffer SOL/USDC/cbBTC (basket-id), {scope}")));
                 assert!(text.contains(&format!("Meteora DLMM SOL/USDC (pair-id), {pair}")));
                 assert!(text.contains(apy) && text.contains("$123.46"));
+                if q == "Сравни" {
+                    assert!(text.starts_with("В Coffer одна LP-позиция"));
+                    assert!(text.contains("напрямую несопоставимы"));
+                } else {
+                    assert!(text.starts_with("One Coffer LP position"));
+                    assert!(text.contains("not directly comparable"));
+                }
                 assert!(
                     !text.contains("99.12") && !text.contains("999%") && !text.contains("always")
                 );

@@ -466,11 +466,36 @@ impl Services {
                 }
             }
             "coffer" if matches!(second.as_str(), "swap" | "add" | "remove" | "create") => {
+                // A question about an operation is not an instruction to open it.
+                if text.contains(['?', '？', '؟'])
+                    || words.iter().skip(2).any(|word| {
+                        matches!(
+                            word.trim_matches(|c: char| !c.is_alphabetic())
+                                .to_lowercase()
+                                .as_str(),
+                            "risks"
+                                | "risk"
+                                | "fees"
+                                | "fee"
+                                | "explain"
+                                | "why"
+                                | "how"
+                                | "риски"
+                                | "риск"
+                                | "комиссия"
+                                | "комиссии"
+                                | "почему"
+                                | "как"
+                        )
+                    })
+                {
+                    return Ok((self.explain(text, history, fresh).await?, None, None));
+                }
                 return Ok((
                     "Review the Coffer action and spending limits.".into(),
                     None,
                     Some("coffer"),
-                ))
+                ));
             }
             "jupiter" if second == "swap" => {
                 return Ok((
