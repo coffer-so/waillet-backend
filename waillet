@@ -8,6 +8,9 @@ base=(docker compose -p waillet -f compose.yaml)
 compose=("${base[@]}")
 keychain=false
 telegram=false
+router_env="$PWD/server/.env"
+default_provider=ollama
+if [[ -e "$router_env" || -L "$router_env" ]]; then default_provider=openrouter; fi
 
 usage() {
     cat <<'HELP'
@@ -17,6 +20,7 @@ usage() {
 ./waillet logs [api|db|telegram]                  Recent service events
 ./waillet stop                                   Stop services and keep all data
 ./waillet test                                   Native tests, lint and proofs
+Default provider is OpenRouter with server/.env, otherwise Ollama.
 HELP
 }
 
@@ -65,14 +69,18 @@ select_provider() {
         return
     fi
     export WAILLET_KEY_PATH="$config/${1}_api_key"
-    if [[ -e "$WAILLET_KEY_PATH" ]]; then
+    if [[ "$1" == openrouter && "$default_provider" == openrouter ]]; then
+        WAILLET_KEY_PATH="$router_env"
+    fi
+    if [[ -e "$WAILLET_KEY_PATH" || -L "$WAILLET_KEY_PATH" ]]; then
         [[ -f "$WAILLET_KEY_PATH" && ! -L "$WAILLET_KEY_PATH" && -O "$WAILLET_KEY_PATH" && -s "$WAILLET_KEY_PATH" ]] ||
             fail "Invalid $1 credential file."
         local mode
         if [[ "$OSTYPE" == darwin* ]]; then mode=$(stat -f %Lp "$WAILLET_KEY_PATH")
         else mode=$(stat -c %a "$WAILLET_KEY_PATH"); fi
         [[ "$mode" == 600 || "$mode" == 400 ]] || fail "Set mode 600 on the $1 credential first."
-        if [[ "$1" == venice ]]; then export WAILLET_KEY_NAME=VENICE_API_KEY_FILE
+        if [[ "$WAILLET_KEY_PATH" == "$router_env" ]]; then export WAILLET_KEY_NAME=OPENROUTER_ENV_FILE
+        elif [[ "$1" == venice ]]; then export WAILLET_KEY_NAME=VENICE_API_KEY_FILE
         else export WAILLET_KEY_NAME=OPENROUTER_API_KEY_FILE; fi
         WAILLET_KEY_UID=$(id -u)
         export WAILLET_KEY_UID
@@ -131,7 +139,7 @@ case "${1:-help}" in
     up)
         [[ $# -le 3 ]] || fail 'Too many arguments.'
         check_local_engine
-        select_provider "${2:-ollama}" "${3:-}"
+        select_provider "${2:-$default_provider}" "${3:-}"
         start_stack ;;
     status) check_local_engine; status ;;
     smoke) check_local_engine; "${base[@]}" exec -T api waillet-smoke ;;

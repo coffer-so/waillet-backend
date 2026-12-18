@@ -42,10 +42,15 @@ fn credential(name: &str, get: &impl Fn(&str) -> Option<String>) -> io::Result<O
     if !matches!(name, "OPENROUTER_API_KEY" | "VENICE_API_KEY") {
         return Ok(direct);
     }
-    let Some(path) = get(&format!("{name}_FILE")).filter(|v| !v.is_empty()) else {
+    let raw = get(&format!("{name}_FILE")).filter(|v| !v.is_empty());
+    let dotenv = (name == "OPENROUTER_API_KEY")
+        .then(|| get("OPENROUTER_ENV_FILE"))
+        .flatten()
+        .filter(|v| !v.is_empty());
+    let Some(path) = raw.as_ref().or(dotenv.as_ref()) else {
         return Ok(direct);
     };
-    if direct.is_some() {
+    if direct.is_some() || (raw.is_some() && dotenv.is_some()) {
         return Err(io::Error::other("Conflicting provider credentials"));
     }
     const MAX: u64 = 16_384;
@@ -55,10 +60,26 @@ fn credential(name: &str, get: &impl Fn(&str) -> Option<String>) -> io::Result<O
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX + 1).read_to_string(&mut key))
         .map_err(|_| invalid())?;
-    if key.len() as u64 > MAX || !key.trim().bytes().all(|b| b.is_ascii_graphic()) {
+    if key.len() as u64 > MAX {
         return Err(invalid());
     }
-    Ok(Some(key.trim().to_owned()))
+    // The local server file accepts just one literal assignment. Never source
+    // it, expand variables or load unrelated settings into the environment.
+    let value = if dotenv.is_some() {
+        key.trim()
+            .strip_prefix("OPENROUTER_API_KEY=")
+            .filter(|s| {
+                s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .ok_or_else(invalid)?
+    } else {
+        key.trim()
+    };
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+    Ok(Some(value.to_owned()))
 }
 
 impl Profile {
@@ -382,6 +403,39 @@ mod tests {
         assert_eq!(v.key, venice.key);
         assert_eq!(v.key.as_deref(), Some("fixture-value"));
         assert_eq!(v.url, "https://openrouter.ai/api/v1/chat/completions");
+    }
+
+    #[test]
+    fn server_env_is_literal_exclusive_and_scoped_to_openrouter() {
+        let path = std::env::temp_dir().join(format!("waillet-env-{}", uuid::Uuid::new_v4()));
+        let file = ("OPENROUTER_ENV_FILE", path.to_str().unwrap());
+        let router = "provider='openrouter'\nmodel='x'";
+        for invalid in [
+            "OPENROUTER_API_KEY=",
+            "VENICE_API_KEY=canary",
+            "canary",
+            "OPENROUTER_API_KEY='canary'",
+            "OPENROUTER_API_KEY=$(canary)",
+            "OPENROUTER_API_KEY=canary\nOTHER=canary",
+            "OPENROUTER_API_KEY=canary\nOPENROUTER_API_KEY=canary",
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            let err = profile(router, &[file]).err().unwrap().to_string();
+            assert_eq!(err, "Invalid provider credential file");
+        }
+        std::fs::write(&path, "OPENROUTER_API_KEY=fixture-1.a_b\r\n").unwrap();
+        let p = profile(router, &[file]).unwrap();
+        assert_eq!(p.key.as_deref(), Some("fixture-1.a_b"));
+        for other in ["OPENROUTER_API_KEY_FILE", "OPENROUTER_API_KEY"] {
+            assert!(profile(router, &[file, (other, "canary")]).is_err());
+        }
+        let venice = profile(
+            "provider='venice'\nmodel='x'",
+            &[file, ("VENICE_API_KEY", "venice")],
+        )
+        .unwrap();
+        assert_eq!(venice.key.as_deref(), Some("venice"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

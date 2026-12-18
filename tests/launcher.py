@@ -65,6 +65,34 @@ class Launcher(unittest.TestCase):
         self.assertNotIn("no-deps telegram", calls)
         self.assertIn("http://127.0.0.1:8787/ready", calls)
 
+    def test_private_server_env_selects_openrouter_only(self):
+        self.fixture("openrouter_api_key")
+        env = self.home / "server/.env"
+        env.parent.mkdir()
+        env.write_text("OPENROUTER_API_KEY=fixture-canary\n")
+        env.chmod(0o644)
+        self.invoke("up", error="mode 600")
+        env.chmod(0o600)
+        calls = self.invoke("up")
+        self.assertIn("compose.credential.yaml build api | openrouter "
+                      "deepseek/deepseek-v4.1-flash OPENROUTER_ENV_FILE .env", calls)
+        self.assertNotIn("compose.keychain.yaml", calls)
+        self.assertNotIn("ollama show", calls)
+        self.assertIn("openrouter custom OPENROUTER_ENV_FILE .env",
+                      self.invoke("up", "openrouter", "custom"))
+        local = self.invoke("up", "ollama")
+        self.assertIn("ollama show", local)
+        self.assertNotIn("compose.credential.yaml", local)
+        self.fixture("venice_api_key")
+        self.assertIn("VENICE_API_KEY_FILE venice_api_key",
+                      self.invoke("up", "venice", "model"))
+        env.unlink()
+        env.symlink_to(self.config / "openrouter_api_key")
+        self.invoke("up", error="Invalid openrouter credential")
+        env.unlink()
+        env.symlink_to(self.home / "missing")
+        self.invoke("up", error="Invalid openrouter credential")
+
     def test_file_profiles_and_optional_bot(self):
         for provider, model in [("openrouter", "family/model"), ("venice", "model")]:
             with self.subTest(provider=provider):
