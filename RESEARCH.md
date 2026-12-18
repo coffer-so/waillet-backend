@@ -26,7 +26,7 @@ This file records the design, source checks and release criteria. The README tra
 
 ## 3. Wallet security and authentication
 
-Use local cryptographic randomness, BIP39 English checksum validation, SLIP-0010 Ed25519 hardened derivation and a known path such as `m/44'/501'/0'/0'`. Show the path on recovery. [Phantom supports multiple paths](https://help.phantom.com/hc/en-us/articles/12988493966227-What-derivation-paths-does-Phantom-wallet-support). An empty address does not establish that the phrase is wrong. Require an offline backup check for a new phrase. Encrypt each secret with a password-derived key, random salt, unique AEAD nonce and authenticated metadata. Scope [Chrome storage](https://developer.chrome.com/docs/extensions/reference/api/storage) to trusted contexts and store ciphertext only. Keep unlocked keys in volatile trusted memory. Avoid clipboard helpers, remote fonts, third-party scripts, content scripts and injected bridges. The [popup closes on blur](https://developer.chrome.com/docs/extensions/develop/ui/add-popup) and [MV3 may evict workers](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle). Enforce expiry on access and immediately before signing even if timers stall. Clear pending work and invalidate late promises. JavaScript cannot guarantee complete memory erasure. On iOS use [device-only Keychain](https://developer.apple.com/documentation/security/restricting-keychain-item-accessibility) and a foreground inactivity deadline.
+Use local cryptographic randomness, BIP39 English checksum validation, SLIP-0010 Ed25519 hardened derivation and a known path such as `m/44'/501'/0'/0'`. Show the path on recovery. [Phantom supports multiple paths](https://help.phantom.com/hc/en-us/articles/12988493966227-What-derivation-paths-does-Phantom-wallet-support). An empty address does not establish that the phrase is wrong. Require an offline backup check for a new phrase. Encrypt each secret with a password-derived key, random salt, unique AEAD nonce and authenticated metadata. Scope [Chrome storage](https://developer.chrome.com/docs/extensions/reference/api/storage) to trusted contexts and store ciphertext only. Keep unlocked keys in volatile trusted memory. Avoid clipboard helpers, remote fonts and third-party scripts. The content script and injected provider exist only for the dApp connection layer in section 13. They never read storage, hold keys or render approvals. The [popup closes on blur](https://developer.chrome.com/docs/extensions/develop/ui/add-popup) and [MV3 may evict workers](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle). Enforce expiry on access and immediately before signing even if timers stall. Clear pending work and invalidate late promises. JavaScript cannot guarantee complete memory erasure. On iOS use [device-only Keychain](https://developer.apple.com/documentation/security/restricting-keychain-item-accessibility) and a foreground inactivity deadline.
 
 Authenticate silently inside the unlocked wallet with a dedicated, domain-separated message inspired by [Sign In With Solana](https://github.com/phantom/sign-in-with-solana). An installation creates a random UUID unrelated to any seed. A short-lived single-use nonce binds the address, installation, purpose, audience and network. Reconstruct the exact message locally and verify Ed25519 server-side. Never sign arbitrary server strings. A short-lived signed bearer JWT identifies the address and installation, using a fixed algorithm, issuer, expiration and audience per [RFC 8725](https://www.rfc-editor.org/rfc/rfc8725). Keep it only in memory. Treat the device ID as a namespace rather than a second secret. A stolen seed compromises all accounts derived from it.
 
@@ -100,7 +100,7 @@ Test exact ticker and collision matching, migration and owner mismatch, invalid 
 
 ## 9. Avalanche C-Chain | Optional second network
 
-Keep Solana as the default. One locally encrypted BIP39 secret yields two independent key paths. Solana uses Ed25519 at m/44'/501'/0'/0'. Avalanche uses secp256k1 at [m/44'/60'/0'/0/0](https://docs.ethers.org/v6/api/wallet/), EIP-55 addresses and [type-2 chain-bound transactions](https://eips.ethereum.org/EIPS/eip-1559). Check [C-Chain mainnet ID 43114](https://build.avax.network/docs/primary-network) on every signing path. The public C-Chain RPC returned 0xa86a during research. No X-Chain or P-Chain actions. The wallet switch changes the visible address, balances, tool routing and signing rules. Switching invalidates pending requests and reviews. Keep one server chat per Solana identity and installation. An EVM address supplied for public reads confers no authentication rights.
+Keep Solana as the default. One locally encrypted BIP39 secret yields two independent key paths. Solana uses Ed25519 at m/44'/501'/0'/0'. Avalanche uses secp256k1 at [m/44'/60'/0'/0/0](https://viem.sh/docs/accounts/local/mnemonicToAccount), EIP-55 addresses and [type-2 chain-bound transactions](https://eips.ethereum.org/EIPS/eip-1559). Check [C-Chain mainnet ID 43114](https://build.avax.network/docs/primary-network) on every signing path. The public C-Chain RPC returned 0xa86a during research. No X-Chain or P-Chain actions. The wallet switch changes the visible address, balances, tool routing and signing rules. Switching invalidates pending requests and reviews. Keep one server chat per Solana identity and installation. An EVM address supplied for public reads confers no authentication rights.
 
 ### Protocol selection
 
@@ -145,3 +145,41 @@ The private [Rust service branch](https://github.com/coffer-so/waillet-backend/t
 ### Open release checks
 
 The client production dependency audit reported zero known advisories after dependency updates and replacement of [native bigint-buffer](https://github.com/advisories/GHSA-3gc7-fjrx-p6mg) with a bounded JavaScript adapter. The Rust lockfile audit still reports [curve25519-dalek](https://rustsec.org/advisories/RUSTSEC-2026-0620.html), [libsqlite3-sys](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) and [rsa](https://rustsec.org/advisories/RUSTSEC-2023-0071.html). The audited curve path requires AVX-512 and nightly for the selected version. Local tests used stable Rust on ARM64. SQLite and RSA were absent from the active PostgreSQL dependency tree. Recheck for the deployment target and after changing Cargo features. An unmaintained bincode dependency also needs migration planning. No independent wallet security audit, production load test or live-value transaction has been completed.
+
+## 13. dApp connections and EVM library
+
+CWallet connects to websites on both networks, so a dApp's own **Connect wallet** button finds it next to Phantom or MetaMask. The agent flow and dApp requests share one pending queue and one review sheet. The agent cannot answer a dApp request. dApp payloads never enter model context as instructions. Build the agent flow first and add this layer behind it. The Chrome client is our own code. [Salmon Wallet](https://github.com/Salmon-HQ/salmon-wallet-frontend) (Apache-2.0, NOTICE) is a reference for the message plumbing, not a fork. Any copied file keeps its license and notice and is marked as changed.
+
+### Path of a request
+
+An injected page script exposes the providers. A content script relays page events to the background service worker over a fixed channel, and nothing else. The background validates the origin and method, checks the grant, and opens one approval window per origin (`popup.html#<request id>`). The extension page reviews, signs on approval and answers by request id. Closing the window counts as a rejection. A rejected origin and its tab cool down for 30 seconds so a page cannot hold the only approval slot.
+
+- Refuse opaque or non-web origins, including sandboxed `null`. Answer unknown methods with a fixed error string and never echo the method back.
+- Approval answers come only from extension pages, checked by sender URL, not by extension ID alone. Content scripts share that ID.
+- Keep the background free of the shared barrel and heavy libraries. MV3 evicts workers, so a lost pending request is rejected, never replayed.
+- Do not polyfill `Buffer` or `process` in page scope. Define `window.solana` and `window.ethereum` only when absent. Discovery goes through the standards below.
+
+### Solana: Wallet Standard
+
+Register through [Wallet Standard](https://github.com/wallet-standard/wallet-standard), which [Solana wallet adapter](https://github.com/anza-xyz/wallet-adapter) and `@solana/react` discover without a CWallet adapter. Expose `standard:connect`, `standard:disconnect` and `standard:events`. Also expose `solana:signIn` ([Sign In With Solana](https://github.com/phantom/sign-in-with-solana)), `solana:signMessage`, `solana:signTransaction` and `solana:signAndSendTransaction` for `solana:mainnet` only. Keep sign-only and sign-and-send distinct. A dApp that asks only for a signature submits the transaction itself. Review every transaction in `signAllTransactions` separately, never as a single blanket approval. Off-chain messages use a domain-separated format that cannot be reinterpreted as a transaction.
+
+### Avalanche: EIP-1193 and EIP-6963
+
+Expose an [EIP-1193](https://eips.ethereum.org/EIPS/eip-1193) provider and announce it through [EIP-6963](https://eips.ethereum.org/EIPS/eip-6963) with its own UUID, name, icon and reverse-DNS ID. Modern connectors discover it without competing for `window.ethereum`. Supported methods are `eth_requestAccounts`, `eth_accounts`, `eth_chainId`, `eth_sendTransaction`, `personal_sign` and `eth_signTypedData_v4`. `wallet_switchEthereumChain` accepts only `0xa86a`, and `wallet_addEthereumChain` is refused. Emit `accountsChanged` and `chainChanged`, and pass reads to the pinned C-Chain RPC. Typed data must carry `chainId` 43114. Show its domain and primary type. Flag `Permit` and `Permit2` as spending approvals. Reject `eth_sign` and raw hash signing.
+
+### Grants and review
+
+- A grant is keyed by network and origin and bound to the address that approved it. Switching account or network revokes the grant for the dApp, which must connect again. Revocation is available in settings.
+- Keep `storage.local` at `TRUSTED_CONTEXTS`. The content script never touches storage.
+- dApp transactions are arbitrary, so the review reports effects, not intent.
+  - **Solana.** Read pre-state with `getMultipleAccounts`. Request post-state from `simulateTransaction` with `sigVerify: false` and `replaceRecentBlockhash: true`. Diff SOL, SPL and Token-2022 balances, delegates and delegated amounts. This also catches approvals granted through CPI.
+  - **Avalanche.** Run `eth_call` and `eth_estimateGas`. Decode known selectors: ERC-20 `approve`, `transfer`, Aave V3 Pool and Uniswap V3 router. Show approval spender and amount, and treat an unlimited approval as a warning.
+- When an effect cannot be determined, say so with a reason and never invent a summary.
+
+### EVM library: viem
+
+Use [viem](https://viem.sh) for all C-Chain work instead of ethers.
+- **Keys.** `mnemonicToAccount` / `HDKey` derive the `m/44'/60'/0'/0/0` account from the shared BIP39 secret.
+- **Chain and RPC.** `avalanche` from `viem/chains` pins chain ID 43114. A `publicClient` handles reads, `eth_call`, gas estimation, nonce and receipts.
+- **Encoding.** `decodeFunctionData` with pinned Aave and Uniswap ABIs drives the review. `serializeTransaction` builds EIP-1559 transactions. `signTypedData` handles EIP-712.
+- **Separation.** viem stays inside the isolated EVM adapter from section 9 and out of the background worker. The Rust service and Aave MCP may prepare unsigned C-Chain transactions. The client still decodes and verifies them with viem before review.
