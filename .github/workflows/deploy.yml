@@ -33,6 +33,8 @@ jobs:
           NGINX_BIN: /usr/sbin/nginx
         run: |
           ./waillet test
+          npm ci --prefix tools/playground --ignore-scripts --no-audit --no-fund
+          node --test tools/playground/*.test.mjs
           /usr/bin/python3 -m unittest discover -s tests -p '*.py'
       - name: Build Linux release
         id: package

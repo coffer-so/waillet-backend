@@ -22,5 +22,9 @@
   "watcher-health": {
     "domain": "proofs/watcher.smt2",
     "violation": "proofs/watcher-violation.smt2"
+  },
+  "wallet-rate": {
+    "domain": "proofs/wallet-rate.smt2",
+    "violation": "proofs/wallet-rate-violation.smt2"
   }
 }

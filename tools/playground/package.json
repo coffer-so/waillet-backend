@@ -1,0 +1,17 @@
+{
+  "name": "waillet-local-playground",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "ethers": "6.17.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test *.test.mjs"
+  },
+  "overrides": {
+    "ws": "8.23.3"
+  }
+}

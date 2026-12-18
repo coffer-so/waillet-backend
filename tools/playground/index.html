@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Waillet · Playground</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/ethers.js"></script>
+  <script defer src="/demo.js"></script>
+  <script defer src="/chat.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="mark">W</span> Waillet <span class="subtitle">Playground</span></div>
+    <button id="reset" disabled>＋ New chat</button>
+  </header>
+  <main>
+    <div class="meta">
+      <span id="status" role="status">Connecting…</span>
+      <span id="address"></span>
+    </div>
+    <section id="thread" aria-label="Conversation" aria-live="polite">
+      <div id="intro">
+        <h1>Ask Waillet</h1>
+        <p>Temporary wallet · Live quotes · No broadcasts</p>
+      </div>
+    </section>
+    <div class="suggestions" aria-label="Example questions">
+      <button type="button" disabled>Balance</button>
+      <button type="button" disabled>Positions</button>
+      <button type="button" disabled>What is a Coffer pool?</button>
+    </div>
+    <div role="alert" id="notice"></div>
+    <form autocomplete="off">
+      <textarea id="message" rows="2" placeholder="Ask a question…" aria-label="Message" maxlength="1024" required></textarea>
+      <p id="addressHint" hidden></p>
+      <div class="controls">
+        <select aria-label="Network" id="chain">
+          <option value="solana">Solana</option>
+          <option value="avalanche">Avalanche</option>
+        </select>
+        <input hidden id="evm" aria-label="Public Avalanche address" aria-describedby="addressHint" placeholder="0x… public address (optional)" spellcheck="false" maxlength="42">
+        <button id="send" disabled>Send ↑</button>
+      </div>
+    </form>
+    <footer>2 chats per 60 seconds per wallet · Live API at waillet-be.coffer.so · Never enter secrets.</footer>
+  </main>
+</body>
+</html>

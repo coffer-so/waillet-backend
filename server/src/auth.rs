@@ -54,6 +54,15 @@ pub fn challenge_text(wallet: &str, device: Uuid, nonce: &str) -> String {
     format!("CWallet login v1\nNetwork: solana:mainnet\nAudience: {AUD}\nAddress: {wallet}\nDevice: {device}\nNonce: {nonce}")
 }
 
+// PostgreSQL locks the conflicting wallet row before testing its older timestamp.
+// Read the clock after lock waits. Refused requests leave both timestamps intact.
+const ADMIT_CHAT: &str = "
+    INSERT INTO chat_admissions AS a (wallet_hash, latest_at)
+    VALUES (sha256($1), clock_timestamp())
+    ON CONFLICT (wallet_hash) DO UPDATE
+    SET previous_at = a.latest_at, latest_at = clock_timestamp()
+    WHERE a.previous_at IS NULL OR a.previous_at <= clock_timestamp() - interval '60 seconds'";
+
 impl Store {
     pub async fn prune(&self) -> Result<()> {
         sqlx::query("DELETE FROM challenges WHERE expires_at <= now()")
@@ -62,6 +71,20 @@ impl Store {
         sqlx::query("DELETE FROM chats WHERE expires_at <= now()")
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM chat_admissions WHERE latest_at <= now() - interval '60 seconds'")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn admit_chat(&self, address: &str) -> Result<()> {
+        let result = sqlx::query(ADMIT_CHAT)
+            .bind(address.as_bytes())
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() != 1 {
+            return Err(Failure::Busy);
+        }
         Ok(())
     }
 
@@ -121,8 +144,10 @@ impl Store {
     }
 
     pub fn claims(&self, headers: &HeaderMap) -> Result<Claims> {
-        let token = headers
-            .get(header::AUTHORIZATION)
+        let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
+        let token = credentials
+            .next()
+            .filter(|_| credentials.next().is_none())
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Failure::Unauthorized)?;
@@ -171,5 +196,142 @@ impl Store {
             return Err(Failure::Conflict);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{sync::Barrier, task::JoinSet};
+
+    async fn store() -> Store {
+        let url = std::env::var("CWALLET_TEST_DATABASE_URL").expect("Use server/check.sh");
+        let pool = PgPool::connect(&url).await.unwrap();
+        sqlx::raw_sql(include_str!("../schema.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        Store { pool, key: vec![] }
+    }
+
+    fn wallet() -> String {
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        solana_pubkey::Pubkey::new_from_array(key.verifying_key().to_bytes()).to_string()
+    }
+
+    #[tokio::test]
+    async fn chat_burst_is_atomic_and_survives_reconnection() {
+        let stores = [Arc::new(store().await), Arc::new(store().await)];
+        let owner = wallet();
+        let start = Arc::new(Barrier::new(24));
+        let mut burst = JoinSet::new();
+        for n in 0..24 {
+            let client = stores[n % 2].clone();
+            let gate = start.clone();
+            let address = owner.clone();
+            burst.spawn(async move {
+                gate.wait().await;
+                client.admit_chat(&address).await
+            });
+        }
+        let mut accepted = 0;
+        while let Some(task) = burst.join_next().await {
+            match task.unwrap() {
+                Ok(()) => accepted += 1,
+                Err(Failure::Busy) => {}
+                other => panic!("unexpected admission result {other:?}"),
+            }
+        }
+        assert_eq!(accepted, 2);
+        for client in stores {
+            client.pool.close().await;
+        }
+        let restarted = store().await;
+        assert!(matches!(
+            restarted.admit_chat(&owner).await,
+            Err(Failure::Busy)
+        ));
+        let other = wallet();
+        restarted.admit_chat(&other).await.unwrap();
+        restarted.admit_chat(&other).await.unwrap();
+        assert!(matches!(
+            restarted.admit_chat(&other).await,
+            Err(Failure::Busy)
+        ));
+        restarted.pool.close().await;
+        assert!(matches!(
+            restarted.admit_chat(&owner).await,
+            Err(Failure::Unavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn chat_window_expires_each_admission_at_exactly_sixty_seconds() {
+        let client = store().await;
+        let owner = wallet();
+        // Substitute only the clock, so the real SQL can be exercised at microsecond precision.
+        let sql = ADMIT_CHAT.replace(
+            "clock_timestamp()",
+            "(timestamptz '2020-01-01 12:00:30+00' + $2::bigint * interval '1 microsecond')",
+        );
+        for (micros, accepted) in [
+            (0_i64, true),
+            (20_000_000, true),
+            (30_000_000, false), // crossing the wall-clock minute grants no capacity
+            (59_999_999, false),
+            (60_000_000, true),
+            (60_000_001, false),
+            (79_999_999, false),
+            (80_000_000, true),
+            (140_000_000, true),
+            (140_000_000, true),
+            (140_000_000, false),
+        ] {
+            let result = sqlx::query(&sql)
+                .bind(owner.as_bytes())
+                .bind(micros)
+                .execute(&client.pool)
+                .await
+                .unwrap();
+            assert_eq!(result.rows_affected() == 1, accepted, "{micros}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_pruning_uses_the_newest_admission_only() {
+        let client = store().await;
+        let owner = wallet();
+        client.admit_chat(&owner).await.unwrap();
+        client.admit_chat(&owner).await.unwrap();
+        sqlx::query("UPDATE chat_admissions SET previous_at=now()-interval '61 seconds' WHERE wallet_hash=sha256($1)")
+            .bind(owner.as_bytes())
+            .execute(&client.pool)
+            .await
+            .unwrap();
+        client.prune().await.unwrap();
+        client.admit_chat(&owner).await.unwrap();
+        assert!(matches!(
+            client.admit_chat(&owner).await,
+            Err(Failure::Busy)
+        ));
+        sqlx::query(
+            "UPDATE chat_admissions SET previous_at=now()-interval '61 seconds',
+                     latest_at=now()-interval '60 seconds' WHERE wallet_hash=sha256($1)",
+        )
+        .bind(owner.as_bytes())
+        .execute(&client.pool)
+        .await
+        .unwrap();
+        client.prune().await.unwrap();
+        let removed = sqlx::query("SELECT 1 FROM chat_admissions WHERE wallet_hash=sha256($1)")
+            .bind(owner.as_bytes())
+            .fetch_optional(&client.pool)
+            .await
+            .unwrap();
+        assert!(removed.is_none());
+        client.admit_chat(&owner).await.unwrap();
+        client.admit_chat(&owner).await.unwrap();
     }
 }

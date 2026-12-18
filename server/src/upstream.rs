@@ -1,7 +1,36 @@
 use crate::{Failure, Result};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{cell::Cell, future::Future, time::Duration};
+
+const MAX_REQUESTS: u8 = 6;
+const MAX_TURN: Duration = Duration::from_secs(25);
+tokio::task_local! {
+    static REMAINING: Cell<u8>;
+}
+
+// join! polls all sources in this task. A single shared counter covers parallel
+// branches, including the model. No turn may spawn a detached tool worker.
+pub(super) async fn bounded<T>(turn: impl Future<Output = Result<T>>) -> Result<T> {
+    within(MAX_TURN, turn).await
+}
+
+async fn within<T>(duration: Duration, turn: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(duration, REMAINING.scope(Cell::new(MAX_REQUESTS), turn))
+        .await
+        .map_err(|_| Failure::Timeout)?
+}
+
+fn charge() -> Result<()> {
+    // Non-chat reads and internal monitoring use separate endpoint limits.
+    REMAINING
+        .try_with(|remaining| {
+            let next = remaining.get().checked_sub(1).ok_or(Failure::Busy)?;
+            remaining.set(next);
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+}
 
 #[derive(Clone)]
 pub(super) struct Services {
@@ -11,6 +40,7 @@ pub(super) struct Services {
     pub rpc_url: String,
     pub mcp_url: String,
     pub jupiter_url: String,
+    pub avax_url: String,
     pub profile: crate::model::Profile,
     pub kamino_url: String,
     pub vybe_url: String,
@@ -25,6 +55,7 @@ impl Services {
             http: Client::builder()
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(Duration::from_secs(8))
+                .retry(reqwest::retry::never())
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .build()
@@ -32,6 +63,7 @@ impl Services {
             rpc_url: std::env::var("CWALLET_RPC_URL")
                 .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".into()),
             mcp_url: "https://mcp.coffer.so/mcp".into(),
+            avax_url: "https://api.avax.network/ext/bc/C/rpc".into(),
             jupiter_url: "https://api.jup.ag/swap/v2/order".into(),
             profile,
             kamino_url: "https://api.kamino.finance".into(),
@@ -41,6 +73,17 @@ impl Services {
     }
 
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        if !matches!(
+            method,
+            "getGenesisHash"
+                | "getBalance"
+                | "getTokenAccountsByOwner"
+                | "getMultipleAccounts"
+                | "getLatestBlockhash"
+                | "getFeeForMessage"
+        ) {
+            return Err(Failure::Invalid);
+        }
         let req = self
             .http
             .post(&self.rpc_url)
@@ -50,6 +93,17 @@ impl Services {
     }
 
     pub async fn tool(&self, name: &str, arguments: Value) -> Result<Value> {
+        if !matches!(
+            name,
+            "coffer_get_overview"
+                | "coffer_quote_swap"
+                | "coffer_search_tokens"
+                | "coffer_list_pools"
+                | "coffer_get_pool"
+                | "coffer_get_wallet_positions"
+        ) {
+            return Err(Failure::Invalid);
+        }
         let req=self.http.post(&self.mcp_url)
             .header("Accept","application/json, text/event-stream")
             .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
@@ -83,6 +137,7 @@ fn rpc_result(body: &str) -> Result<Value> {
 }
 
 pub(super) async fn read(request: RequestBuilder, max: usize) -> Result<String> {
+    charge()?;
     let mut res = request.send().await.map_err(|_| Failure::Provider)?;
     if !res.status().is_success() {
         return Err(Failure::Provider);
@@ -95,4 +150,39 @@ pub(super) async fn read(request: RequestBuilder, max: usize) -> Result<String> 
         body.extend_from_slice(&chunk);
     }
     String::from_utf8(body).map_err(|_| Failure::Provider)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_sources_share_one_bound_but_independent_turns_do_not() {
+        async fn consume() -> Result<()> {
+            let half = || async {
+                for _ in 0..3 {
+                    tokio::task::yield_now().await;
+                    charge()?;
+                }
+                Ok::<_, Failure>(())
+            };
+            tokio::try_join!(half(), half())?;
+            assert!(matches!(charge(), Err(Failure::Busy)));
+            assert!(matches!(charge(), Err(Failure::Busy)));
+            Ok(())
+        }
+        let (one, two) = tokio::join!(bounded(consume()), bounded(consume()));
+        one.unwrap();
+        two.unwrap();
+        charge().unwrap();
+    }
+
+    #[tokio::test]
+    async fn deadline_cancels_the_turn() {
+        let never = std::future::pending::<Result<()>>();
+        assert!(matches!(
+            within(Duration::from_millis(5), never).await,
+            Err(Failure::Timeout)
+        ));
+    }
 }

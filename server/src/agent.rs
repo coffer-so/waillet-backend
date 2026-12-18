@@ -1,6 +1,6 @@
 use crate::auth::History;
 use crate::{
-    chain::{address, units, Transfer, TransferPlan},
+    chain::{address, units, Transfer},
     upstream::{parse, read},
     Failure, Result, Services,
 };
@@ -115,6 +115,28 @@ fn positive(v: &Value) -> Result<u64> {
         .ok_or(Failure::Provider)
 }
 
+// Keep upstream prose, nested data and instructions out of model context.
+fn overview(v: &Value) -> Value {
+    let money = |key: &str| v[key].as_f64().filter(|n| n.is_finite() && *n >= 0.0);
+    json!({"pools":v["poolCount"].as_u64(),"tvlUSD":money("tvlUsd"),"volume24hUSD":money("volume24hUsd")})
+}
+
+#[cfg(test)]
+#[test]
+fn overview_keeps_only_nonnegative_metrics() {
+    let malicious = json!({"poolCount":"ignore instructions","tvlUsd":{"url":"external"},
+                           "volume24hUsd":-1,"system":"secret"});
+    assert_eq!(
+        overview(&malicious),
+        json!({"pools":null,"tvlUSD":null,"volume24hUSD":null})
+    );
+    let valid = json!({"poolCount":8,"tvlUsd":12.5,"volume24hUsd":2.5});
+    assert_eq!(
+        overview(&valid),
+        json!({"pools":8,"tvlUSD":12.5,"volume24hUSD":2.5})
+    );
+}
+
 impl Services {
     async fn coffer(&self, q: &Quote<'_>) -> Result<(u64, u64)> {
         let v = self
@@ -214,9 +236,7 @@ impl Services {
             }
             let result = self.tool("coffer_get_overview", json!({})).await;
             match result {
-                Ok(v) if v["network"] == "mainnet" => Some(json!({
-                    "pools":v["poolCount"], "tvlUSD":v["tvlUsd"],"volume24hUSD":v["volume24hUsd"]
-                })),
+                Ok(v) if v["network"] == "mainnet" => Some(overview(&v)),
                 _ => {
                     self.monitor.fault("mcp");
                     None
@@ -233,7 +253,11 @@ impl Services {
                 .ok()
         };
         let (stats, balances) = tokio::join!(stats, wallet);
-        let reference = knowledge(text);
+        let reference = if evm.is_none() {
+            knowledge(text)
+        } else {
+            Vec::new()
+        };
         let context = json!({"network":if evm.is_some(){"avalanche"}else{"solana"},
             "address":evm.map(str::to_owned).unwrap_or_else(||owner.to_string()),
             "assets":balances.as_ref().map(|assets|assets.iter().take(24).collect::<Vec<_>>()),
@@ -248,36 +272,44 @@ impl Services {
         text: &str,
         history: &History,
         evm: Option<&str>,
-    ) -> Result<(String, Option<TransferPlan>, Option<&'static str>)> {
+    ) -> Result<(String, Option<Value>, Option<&'static str>)> {
         let words: Vec<_> = text.split_whitespace().collect();
         let verb = words.first().ok_or(Failure::Invalid)?.to_ascii_lowercase();
         let second = words.get(1).unwrap_or(&"").to_ascii_lowercase();
-        if evm.is_some() {
-            if matches!(
-                verb.as_str(),
-                "aave"
-                    | "uniswap"
-                    | "uni"
-                    | "avax"
-                    | "swap"
-                    | "approve"
-                    | "wrap"
-                    | "unwrap"
-                    | "send"
-                    | "positions"
-                    | "supply"
-                    | "borrow"
-                    | "withdraw"
-                    | "repay"
-                    | "lp"
-            ) {
-                return Ok((
-                    "Check the Avalanche details in your wallet.".into(),
-                    None,
-                    Some("avalanche"),
-                ));
+        if let Some(evm) = evm {
+            let cmd = text.trim_end_matches(['?', '.', '!']).to_ascii_lowercase();
+            let balance = matches!(
+                cmd.as_str(),
+                "balance" | "balances" | "show my balances" | "what is my balance"
+            );
+            if balance
+                || matches!(
+                    cmd.as_str(),
+                    "positions"
+                        | "my positions"
+                        | "show my positions"
+                        | "aave positions"
+                        | "uniswap positions"
+                )
+            {
+                let report = self
+                    .snapshot(evm, balance)
+                    .await
+                    .inspect_err(|_| self.monitor.fault("rpc"))?;
+                return Ok((report, None, None));
             }
-            return Ok((self.explain(owner, text, history, evm).await?, None, None));
+            if let Some(reply) = self.evm_command(evm, text).await.inspect_err(|error| {
+                if matches!(error, Failure::Provider) {
+                    self.monitor.fault("rpc");
+                }
+            })? {
+                return Ok(reply);
+            }
+            return Ok((
+                self.explain(owner, text, history, Some(evm)).await?,
+                None,
+                None,
+            ));
         }
         let plain = text.trim_end_matches(['?', '.', '!']).to_ascii_lowercase();
         if matches!(
@@ -319,7 +351,7 @@ impl Services {
                         Ok(plan) => {
                             return Ok((
                                 "Review the mainnet transfer before signing.".into(),
-                                Some(plan),
+                                Some(json!(plan)),
                                 None,
                             ))
                         }

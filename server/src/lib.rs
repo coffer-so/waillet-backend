@@ -1,6 +1,10 @@
+#![forbid(unsafe_code)]
+
 mod agent;
 mod auth;
+mod avalanche;
 mod chain;
+mod guard;
 mod model;
 pub mod monitor;
 mod portfolio;
@@ -103,6 +107,11 @@ async fn chat(
     Json(q): Json<Question>,
 ) -> Reply {
     let c = s.store.claims(&headers)?;
+    // One deadline for the authenticated operation, including SQL admission and save.
+    upstream::bounded(chat_turn(&s, ip, c, q)).await
+}
+
+async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
     let text = q.message.trim();
     let evm = match (
         q.chain.as_deref().unwrap_or("solana"),
@@ -118,7 +127,14 @@ async fn chat(
         }
         _ => return Err(Failure::Invalid),
     };
-    if text.is_empty() || text.encode_utf16().count() > 1024 || agent::sensitive(text) {
+    if text.is_empty() || text.encode_utf16().count() > 1024 {
+        return Err(Failure::Invalid);
+    }
+    // A wallet-side pool creation requires a public metadata URI. Only the exact
+    // fixed command may carry it. Never fetch, store or forward that URI.
+    let metadata = evm.is_none() && guard::creation_metadata(&q.message);
+    let text = if metadata { "Coffer create" } else { text };
+    if !metadata && guard::unsafe_text(&q.message) {
         return Err(Failure::Invalid);
     }
     let _slot = s.memory.reserve(ip, Some(&c.sub))?;
@@ -126,13 +142,13 @@ async fn chat(
     if q.session != convo.id {
         return Err(Failure::Conflict);
     }
-    let (answer, plan, action) = tokio::time::timeout(
-        Duration::from_secs(42),
-        s.services
-            .respond(&address(&c.sub)?, text, &convo.history, evm),
-    )
-    .await
-    .map_err(|_| Failure::Timeout)??;
+    // A restart, fresh token, chain or new device cannot reset this subject's quota.
+    // Charge before the first outbound request, even if a provider subsequently fails.
+    s.store.admit_chat(&c.sub).await?;
+    let (answer, plan, action) = s
+        .services
+        .respond(&address(&c.sub)?, text, &convo.history, evm)
+        .await?;
     s.store
         .save(
             &c,

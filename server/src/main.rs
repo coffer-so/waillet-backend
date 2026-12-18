@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{env, io, net::SocketAddr, process::ExitCode, time::Duration};
 use tokio::net::TcpListener;
 
@@ -47,6 +49,15 @@ fn read_config() -> io::Result<String> {
 
 async fn run() -> io::Result<()> {
     let url = env::var("DATABASE_URL").map_err(|_| io::Error::other("DATABASE_URL required"))?;
+    // Compose orders the initial start. Docker may restore the API first after reboot.
+    if url.ends_with("?host=/var/run/postgresql") {
+        for _ in 0..40 {
+            if std::path::Path::new("/var/run/postgresql/.s.PGSQL.5432").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
     let config = read_config()?;
     let (api, metrics) = cwallet_backend::routers(&url, &config).await?;
     let socket = TcpListener::bind(bind_address()?).await?;

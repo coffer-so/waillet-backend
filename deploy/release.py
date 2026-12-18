@@ -144,7 +144,9 @@ def activate(old, sha, image, github):
         run(COMPOSE + ["run", "--rm", "--no-deps", "-T", "api", "cwallet-backend",
                        "--check-provider"], env)
         try:
+            from deploy.isolation import assert_runtime
             up(env)
+            assert_runtime()
             save(dict(sha=sha, env=env, github=github))
         except Exception:
             if old and old["env"].get("WAILLET_PROVIDER") in PROVIDERS:
@@ -191,6 +193,7 @@ def deploy(args, stream):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
     os.umask(0o077)
     syslog.openlog("waillet-release")
     try:

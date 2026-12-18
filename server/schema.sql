@@ -16,6 +16,15 @@ CREATE TABLE IF NOT EXISTS chats (
 );
 CREATE INDEX IF NOT EXISTS chats_expiry ON chats (expires_at);
 
+-- Only the latest two admissions matter to a rolling two-per-minute limit.
+CREATE TABLE IF NOT EXISTS chat_admissions (
+    wallet_hash bytea PRIMARY KEY CHECK (octet_length(wallet_hash) = 32),
+    previous_at timestamptz,
+    latest_at timestamptz NOT NULL,
+    CHECK (previous_at <= latest_at)
+);
+CREATE INDEX IF NOT EXISTS chat_admissions_expiry ON chat_admissions (latest_at);
+
 -- One aggregate per UTC admission day. No wallet IDs or prompts are stored.
 CREATE TABLE IF NOT EXISTS model_usage (
     day date PRIMARY KEY,

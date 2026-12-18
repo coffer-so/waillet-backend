@@ -5,6 +5,7 @@ test "$(id -u)" = 0
 test -x deploy/activate
 test -f deploy/release.py
 test -f deploy/receiver.py
+test -f deploy/isolation.py
 test -f compose.credential.yaml
 test -f server/agent.toml
 if find . \( ! -user root -o -perm /022 -o -type l \) -print -quit | grep -q .; then

@@ -11,10 +11,21 @@ PROOFS = ROOT / "proofs"
 BINDINGS = {
     "server/schema.sql": [
         "nonce uuid PRIMARY KEY",
+        "wallet_hash bytea PRIMARY KEY",
         "PRIMARY KEY (address, device)",
         "CHECK (jsonb_array_length(history) <= 6)",
     ],
+    "server/src/lib.rs": [
+        "s.store.admit_chat(&c.sub).await?;",
+        "upstream::bounded(chat_turn(&s, ip, c, q)).await",
+    ],
     "server/src/auth.rs": [
+        "INSERT INTO chat_admissions AS a (wallet_hash, latest_at) VALUES (sha256($1), clock_timestamp())",
+        "ON CONFLICT (wallet_hash) DO UPDATE SET previous_at = a.latest_at, latest_at = clock_timestamp()",
+        "WHERE a.previous_at IS NULL OR a.previous_at <= clock_timestamp() - interval '60 seconds'",
+        "DELETE FROM chat_admissions WHERE latest_at <= now() - interval '60 seconds'",
+        "sqlx::query(ADMIT_CHAT).bind(address.as_bytes()).execute(&self.pool)",
+        "if result.rows_affected() != 1 { return Err(Failure::Busy); }",
         "key.verify_strict(challenge_text(&p.address, p.device, &p.nonce).as_bytes(), &sig,)",
         "DELETE FROM challenges WHERE nonce=$1 AND address=$2 AND device=$3 AND expires_at>now()",
         ".bind(nonce).bind(&p.address).bind(p.device).execute(&self.pool)",
@@ -100,6 +111,13 @@ BINDINGS = {
 
 # A broken guard or field should give a concrete SAT counterexample.
 MUTATIONS = {
+    "wallet-rate": [
+        ("(not hasPrevious)", "true"),
+        ("(<= previous limit)", "(< previous limit)"),
+        ("(ite allowed latest previous)", "previous"),
+        ("(ite allowed now latest)", "now"),
+        ("(<= latest limit)", "(<= previous limit)"),
+    ],
     "login-replay": [
         ("(and present (not firstOK))", "present"),
         ("(= owner a)", "true"),

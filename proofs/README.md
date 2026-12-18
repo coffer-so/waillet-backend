@@ -39,3 +39,7 @@ Assume a single serial sender, monotonic time and completed sleeps. The modeled 
 Two independently sampled file ages represent the API checker and Telegram long poll. The health probe succeeds exactly when both markers are readable, in the past or present, and younger than their respective deadlines. The API checker marks a completed probe regardless of API availability. The Telegram worker marks only validated updates responses, including an empty update list after a successful long poll.
 
 The model assumes private tmpfs, correct file timestamps and the two reviewed write sites. It allows negative ages after a clock correction. The result describes observed progress at the time of each read. It does not certify external delivery or wake a suspended machine.
+
+## Wallet chat quota
+
+For one authenticated subject, the first admission creates a row with one timestamp. The model begins with one or two stored timestamps and checks one subsequent atomic admission. Two timestamps in the last 60 seconds exclude a third. The oldest admission expires exactly at the boundary. A refusal preserves both times. Cleanup only forgets a row once its latest admission has expired. This translation assumes nondecreasing database time, unique address encodings, collision resistance and serialized updates to the same PostgreSQL row. Network counters and the mapping from a recovery phrase to potentially many addresses are outside this property.

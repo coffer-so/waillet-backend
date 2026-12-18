@@ -135,6 +135,7 @@ class Activation(unittest.TestCase):
         self.verify = self.enterContext(patch.object(receiver, "verify", return_value=CLAIMS))
         self.command = self.enterContext(patch("subprocess.run"))
         self.chown = self.enterContext(patch("os.chown"))
+        self.isolation = self.enterContext(patch("deploy.isolation.assert_runtime"))
         self.log = self.enterContext(patch("syslog.syslog"))
 
     def current(self):
@@ -264,6 +265,19 @@ class Activation(unittest.TestCase):
             release.activate(old, SHA, IMAGE, None)
         self.assertEqual(self.command.call_args.args[0], release.COMPOSE + ["stop", "api", "telegram"])
         self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_isolation_failure_restores_old_release(self):
+        self.receive(bundle())
+        self.isolation.assert_called_once_with()
+        old = self.current()
+        old_files = set(self.state.iterdir())
+        self.isolation.side_effect = ValueError
+        with self.assertRaises(ValueError):
+            release.activate(old, "b" * 40, IMAGE, None)
+        self.assertEqual(self.command.call_args.kwargs["env"], {**release.BASE, **old["env"]})
+        self.assertEqual(self.current(), old)
+        self.assertEqual(set(self.state.iterdir()), old_files)
+        self.log.assert_called_once()
 
     def test_recover_old_services_if_start_or_commit_fails(self):
         self.receive(bundle())

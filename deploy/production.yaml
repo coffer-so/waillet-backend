@@ -8,16 +8,6 @@ services:
     env_file: !reset []
     environment:
       WAILLET_TRUSTED_PROXY_IP: 172.30.58.1
-    # Docker restarts services independently after host reboots.
-    command:
-      - /bin/sh
-      - -ec
-      - |
-        for n in 1 2 3 4 5 6 7 8 9 10; do
-          if [ -S /var/run/postgresql/.s.PGSQL.5432 ]; then break; fi
-          sleep 1
-        done
-        exec cwallet-backend
     mem_limit: 240m
     pids_limit: 96
   telegram:

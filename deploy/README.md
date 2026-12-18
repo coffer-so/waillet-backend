@@ -42,7 +42,7 @@ Edit only the root-owned file at /etc/waillet/.env with mode 0600. The parser ac
 cd /opt/waillet
 vi -n /etc/waillet/.env
 python3 -I deploy/release.py apply
-docker exec waillet-api-1 printenv WAILLET_PROVIDER WAILLET_MODEL
+python3 -c 'import json; d=json.load(open("/var/lib/waillet/current.json"))["env"]; print(d["WAILLET_PROVIDER"],d["WAILLET_MODEL"])'
 docker exec waillet-api-1 waillet-smoke
 ~~~
 
@@ -81,6 +81,19 @@ docker exec -u postgres waillet-db-1 pg_dump -U postgres -d waillet -Fc \
 docker exec -i -u postgres waillet-db-1 pg_restore -U postgres -d waillet \
   --role=waillet --no-owner --no-acl --single-transaction --exit-on-error < "$BACKUP"
 ~~~
+
+## Runtime isolation
+
+The production API and Telegram images use a scratch filesystem containing three binaries, glibc runtime libraries, DNS configuration and license text. They have no shell or package manager. Both run as 10001:10001 with a read-only root filesystem, all capabilities dropped, no new privileges and an active seccomp filter. PostgreSQL uses a separate container. Only the API sees its Unix socket. Neither runtime has a Docker socket. The watcher alone has a bounded temporary heartbeat directory.
+
+After readiness and before recording a new release, `deploy/isolation.py` checks the expected containers and live processes, UID/GID, namespaces, credentials, mounts, ports and selected forbidden paths. Missing evidence rejects the candidate and triggers rollback. To repeat on the host as root, run
+
+~~~sh
+cd /opt/waillet
+python3 -I -c 'import sys; sys.path.insert(0,"/opt/waillet"); from deploy.isolation import assert_runtime; assert_runtime()'
+~~~
+
+The check is specific to the production topology. Review intentional Compose or engine changes before activation. It is a point-in-time check and does not guarantee immunity to new vulnerabilities.
 
 ## Release trust
 
