@@ -14,7 +14,7 @@ BINDINGS = {
         "wallet_hash bytea PRIMARY KEY",
         "PRIMARY KEY (ip_hash, admitted_at)",
         "PRIMARY KEY (address, device)",
-        "CHECK (jsonb_array_length(history) <= 6)",
+        "CHECK (jsonb_array_length(history) <= 24)",
     ],
     "server/src/usage.rs": [
         "let ceiling = if faq || guest {self.share(75)} else {self.limit};",
@@ -60,7 +60,7 @@ BINDINGS = {
         "session=CASE WHEN $4 OR chats.expires_at<=now() THEN excluded.session ELSE chats.session END",
         "history=CASE WHEN $4 OR chats.expires_at<=now() THEN '[]'::jsonb ELSE chats.history END",
         ".bind(&c.sub).bind(c.device).bind(Uuid::new_v4()).bind(reset)",
-        "if chat.history.len() >= 6 { chat.history.pop_front(); } chat.history.push_back((q,a));",
+        "if chat.history.len() >= 24 { chat.history.pop_front(); } chat.history.push_back((q,a));",
         "UPDATE chats SET history=$1, revision=revision+1,",
         "WHERE address=$2 AND device=$3 AND session=$4 AND revision=$5 AND expires_at>now()",
         ".bind(DbJson(chat.history)).bind(&c.sub).bind(c.device).bind(chat.id).bind(chat.revision)",
@@ -222,7 +222,7 @@ MUTATIONS = {
         ("(= currentSid savedSid)", "true"),
         ("(= actualRev savedRev)", "true"),
         ("(ite rotate 0 turns)", "turns"),
-        ("(>= currentTurns 6)", "(> currentTurns 6)"),
+        ("(>= currentTurns 24)", "(> currentTurns 24)"),
     ],
     "exact-signing": [
         ("#x0c", "#x03"),

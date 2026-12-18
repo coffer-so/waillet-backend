@@ -42,7 +42,12 @@ fn solana(data: &mut Value) -> Vec<Value> {
         && rows.iter().all(|r| raw(&r["amount"]) == Some(0))
         && data["cofferPositions"]["count"] == 0
         && data["cofferPositions"]["usd"].as_f64() == Some(0.0)
-        && data["kamino"]["count"] == 0;
+        && data["kamino"]["count"] == 0
+        && data["defi"].as_object().is_none_or(|sources| {
+            sources
+                .values()
+                .all(|v| v["count"] == 0 && v["partial"] != true)
+        });
     data["balances"] = json!({"SOL":decimal(sol,9),"USDC":decimal(total_usdc,6),
         "initializedUsdcAta":spendable.map(|n|decimal(n,6)), "gasBufferSOL":decimal(SOL_BUFFER,9)});
     if empty {

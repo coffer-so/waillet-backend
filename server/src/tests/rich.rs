@@ -19,9 +19,96 @@ async fn turn(s: &Services, text: &str, evm: Option<&str>) -> cards::Turn {
 }
 
 #[tokio::test]
+async fn user_transfer_and_short_followup_keep_the_same_session_without_replaying() {
+    let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+    let state = connect(&url, services().await).await.unwrap();
+    let r = routes(state.clone());
+    let device = Uuid::new_v4();
+    let (_, login) = call(&r, "POST", "/v1/login", proof(&r, 243, device).await, "").await;
+    let t = login["token"].as_str().unwrap();
+    let recipient = public(33).to_string();
+    let input = format!("0.01 сол отправь сюда {recipient}");
+    let request = |message: &str| json!({"message":message,"session":login["session"],"chain":"solana","uiVersion":1});
+    let (status, first) = call(&r, "POST", "/v1/chat", request(&input), t).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["plan"]["recipient"], recipient);
+    assert_eq!(first["plan"]["amount"], "10000000");
+    let (status, second) = call(&r, "POST", "/v1/chat", request("делай"), t).await;
+    assert_eq!(status, 200, "{second}");
+    assert!(second["plan"].is_null() && second["action"].is_null());
+    assert_eq!(
+        second["ui"]["blocks"][1],
+        json!({"type":"builder","control":"open","family":"send","operation":"send"})
+    );
+    let (_, again) = call(&r, "POST", "/v1/login", proof(&r, 243, device).await, "").await;
+    assert_eq!(again["session"], login["session"]);
+    assert_eq!(
+        again["history"],
+        json!([[input, first["answer"]], ["делай", second["answer"]]])
+    );
+}
+
+#[tokio::test]
+async fn typed_coffer_builders_and_read_only_positions_are_separate() {
+    let s = services().await;
+    let pool = "6NjpZAqu5BHnNf9xMKgesVS6WBGE4ZLT8DvrdsGCjLg5";
+    for (query, op) in [
+        (format!("Coffer add 1 USDC to {pool}"), "add"),
+        (format!("Coffer remove 1 LP from {pool}"), "remove"),
+        ("Coffer swap 0.1 SOL to USDC".to_owned(), "swap"),
+    ] {
+        let reply = turn(&s, &query, None).await;
+        assert_eq!(reply.action, Some("coffer"), "{query}");
+        assert!(reply.plan.is_none());
+        let blocks = reply.ui.unwrap()["blocks"].clone();
+        assert!(
+            blocks
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["type"] == "builder" && b["family"] == "coffer" && b["operation"] == op),
+            "{blocks}"
+        );
+    }
+    for (query, included) in [
+        ("Где мои позиции в Кофере?", "Coffer"),
+        ("Что у меня в Камино?", "Kamino Lend"),
+        ("Покажи мои позиции", "Orca"),
+        ("Meteora positions", "Meteora"),
+    ] {
+        let reply = turn(&s, query, None).await;
+        assert!(
+            reply.answer.contains(included),
+            "{query} {:?}",
+            reply.answer
+        );
+        assert!(reply.plan.is_none() && reply.action.is_none());
+        assert_eq!(reply.ui.unwrap()["blocks"][2]["type"], "positions");
+    }
+}
+
+#[tokio::test]
 async fn release_sends_only_current_verified_command_in_the_active_network() {
     let s = services().await;
     for (q, evm, kind, amount) in [
+        (
+            format!("send 0.01 sol here {}", public(2)),
+            None,
+            "solana-send",
+            "10000000",
+        ),
+        (
+            format!("0,01 сол отправь сюда {}", public(2)),
+            None,
+            "solana-send",
+            "10000000",
+        ),
+        (
+            format!("Envía 0.01 SOL a {}", public(2)),
+            None,
+            "solana-send",
+            "10000000",
+        ),
         (
             format!("Переведи 0,1 SOL на кошелёк {}", public(2)),
             None,

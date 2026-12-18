@@ -313,6 +313,7 @@ impl Services {
 
     async fn explain(&self, text: &str, history: &History, fresh: &Value) -> Result<String> {
         let mut context = fresh.clone();
+        crate::portfolio::defi::for_model(&mut context, text);
         context["question"] = json!(text);
         context["documentation"] = crate::reference::retrieve(text, false);
         let metrics = crate::observations::pools(self, text, false).await;
@@ -357,6 +358,9 @@ impl Services {
         let second = words.get(1).unwrap_or(&"").to_ascii_lowercase();
         if let Some(intent) = crate::local_action::parse(text, evm.is_some()) {
             return Ok((intent.explanation(text), None, Some(intent.family)));
+        }
+        if let Some(report) = crate::portfolio::defi::answer(text, fresh) {
+            return Ok((report, None, None));
         }
         if let Some(answer) = crate::lending_rates::answer(self, text, evm.is_some()).await {
             return Ok((answer, None, None));

@@ -13,4 +13,4 @@
   (and rotate (= savedSid sid) accepted)
   ; Two responses from a single snapshot both commit.
   (and accepted (canSave nextRev))
-  (< nextTurns 0) (> nextTurns 6)))
+  (< nextTurns 0) (> nextTurns 24)))

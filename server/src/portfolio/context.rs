@@ -38,6 +38,13 @@ fn obligations(owner: &str, data: &Value) -> Result<Value> {
             return Err(Failure::Provider);
         }
         // Never treat a missing value on a reported position as zero.
+        if state["lastUpdate"]
+            .get("stale")
+            .is_some_and(|v| v != false && v != 0 && v != "0")
+        {
+            deposits = None;
+            debt = None;
+        }
         let sum = |prior: Option<u128>, field: &str| -> Result<Option<u128>> {
             let Some(value) = state.get(field) else {
                 return Ok(None);
@@ -133,17 +140,21 @@ impl Services {
 
     #[cfg(test)]
     pub(crate) async fn sol_context(&self, owner: &Pubkey) -> Value {
-        self.sol_snapshot(owner, false).await
+        self.collect_wallet(owner, false, false).await
     }
 
     pub(crate) async fn sol_snapshot(&self, owner: &Pubkey, rich: bool) -> Value {
+        self.collect_wallet(owner, rich, true).await
+    }
+
+    async fn collect_wallet(&self, owner: &Pubkey, rich: bool, protocols: bool) -> Value {
         let key = owner.to_string();
         let kamino = async {
             let req = self.http.get(format!(
                 "{}/kamino-market/{PRIMARY}/users/{key}/obligations",
                 self.kamino_url
             ));
-            obligations(&key, &parse(&read(req, 524_288).await?)?)
+            parse(&read(req, 524_288).await?)
         };
         let (assets, wallet, market, stats) = tokio::join!(
             self.context_assets(owner),
@@ -171,17 +182,41 @@ impl Services {
             "assets":assets.as_ref().map(|(rows,_)| &rows[..rows.len().min(24)]),
             "coffer":usable("mcp",stats),
             "cofferPositions":usable("mcp",wallet.as_ref().map_err(|_| Failure::Provider).and_then(|v| positions(&key,v))),
-            "kamino":usable("kamino",market)
+            "kamino":usable("kamino",market.as_ref().map_err(|_| Failure::Provider).and_then(|v| obligations(&key,v)))
         });
+        if protocols {
+            let rows = assets.as_ref().map(|(r, _)| r.as_slice());
+            super::defi::enrich(
+                self,
+                owner,
+                rows,
+                wallet
+                    .as_ref()
+                    .ok()
+                    .filter(|_| context["cofferPositions"].is_object()),
+                market.as_ref().ok(),
+                &mut context,
+            )
+            .await;
+        }
         if rich {
             // Extracted before inference. No provider names or other untrusted text
             // from the detailed portfolio enter the prompt or chat history.
-            let pools = if !context["cofferPositions"].is_null() {
+            let verified = &context["defi"]["coffer"];
+            let pools = if let Some(rows) = verified["rows"]
+                .as_array()
+                .filter(|rows| !rows.is_empty() && verified["partial"] != true)
+            {
+                Some(rows.iter().take(64).map(|p|{
+                    let id = p["pool"].as_str().unwrap_or_default();
+                    json!({"pool":id,"label":format!("Coffer LP {}",id.chars().take(6).collect::<String>()),"valueUsd":p["usd"]})
+                }).collect::<Vec<_>>())
+            } else if !context["cofferPositions"].is_null() {
                 wallet.ok().map(|w| {
                     w["positions"]
                         .as_array()
-                        .unwrap()
-                        .iter()
+                        .into_iter()
+                        .flatten()
                         .take(64)
                         .map(|p| {
                             let id = p["pool"].as_str().filter(|x| x.parse::<Pubkey>().is_ok());
@@ -407,6 +442,13 @@ mod tests {
             assert!(response(&batch, 1).is_err());
         }
         let mut row = json!({"owner":OWNER,"lendingMarket":PRIMARY,"depositedValueSf":"1"});
+        let mut stale = row.clone();
+        stale["lastUpdate"] = json!({"stale":1});
+        stale["borrowedAssetsMarketValueSf"] = json!("0");
+        assert_eq!(
+            obligations(OWNER, &json!([stale])).unwrap(),
+            json!({"count":1,"depositsUsd":null,"debtUsd":null})
+        );
         assert_eq!(obligations(OWNER, &json!([])).unwrap()["debtUsd"], 0.0);
         assert!(obligations(OWNER, &json!([row])).unwrap()["debtUsd"].is_null());
         for v in [

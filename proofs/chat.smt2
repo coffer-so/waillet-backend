@@ -14,7 +14,7 @@
 (declare-const savedSid Int)
 (declare-const savedRev Int)
 (declare-const liveAtSave Bool)
-(assert (and (>= revision 0) (<= 0 turns) (<= turns 6)))
+(assert (and (>= revision 0) (<= 0 turns) (<= turns 24)))
 (assert (distinct sid replacement))
 
 ; current, ON CONFLICT(address,device), cases for session and history.
@@ -30,4 +30,4 @@
 (define-fun accepted () Bool (canSave revision))
 (define-fun nextRev () Int (ite accepted (+ revision 1) revision))
 (define-fun nextTurns () Int
-  (ite accepted (+ 1 (ite (>= currentTurns 6) (- currentTurns 1) currentTurns)) currentTurns))
+  (ite accepted (+ 1 (ite (>= currentTurns 24) (- currentTurns 1) currentTurns)) currentTurns))

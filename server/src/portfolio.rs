@@ -1,4 +1,12 @@
+mod coffer_lp;
 mod context;
+pub(crate) mod defi;
+mod earn_farms;
+mod klend;
+mod kvault;
+mod meteora;
+mod orca;
+mod raydium;
 
 use crate::{
     upstream::{parse, read},

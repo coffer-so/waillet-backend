@@ -91,7 +91,8 @@ pub(super) async fn blocks(s: &Services, fresh: &Value, details: &Value) -> [Val
         }
         (
             wallet,
-            json!({"coffer":coffer,"kamino":fresh["kamino"],"staking":staking,"indexed":indexed}),
+            json!({"coffer":coffer,"kamino":fresh["kamino"],"staking":staking,
+                "indexed":crate::portfolio::defi::indexed(fresh, indexed)}),
         )
     };
     [wallet, json!({"type":"positions","sources":sources})]

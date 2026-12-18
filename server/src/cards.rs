@@ -140,7 +140,17 @@ impl Services {
         let mut show_choices = false;
         let mut plan = None;
         let mut action = None;
-        let answer = if let Some(cmd) = send::parse(text) {
+        let russian = text.chars().any(|c| matches!(c, 'А'..='я' | 'ё' | 'Ё'));
+        let answer = if let Some(Some(_)) = send::resume(text, history, evm) {
+            // Only a form. No server plan, recipient inference or implicit approval.
+            blocks.push(builder("send", "send"));
+            if russian {
+                "Открой черновик последнего перевода и проверь сумму и адрес. Ничего не отправлено."
+                    .into()
+            } else {
+                "Review the amount and recipient in the previous transfer draft. Nothing has been sent.".into()
+            }
+        } else if let Some(cmd) = send::parse(text) {
             let sent = match cmd {
                 Some(command) => command.build(self, owner, evm).await,
                 None => Err(Failure::Invalid),
@@ -155,14 +165,25 @@ impl Services {
                 }
                 Err(Failure::Invalid) => {
                     blocks.push(builder("send", "send"));
-                    if text.starts_with(|c: char| !c.is_ascii()) {
+                    if russian {
                         "Перевод не подготовлен. Проверь адрес, сеть, сумму, точный mint или контракт токена и остаток на комиссию.".into()
                     } else {
                         "No transfer prepared. Check the recipient, network, amount, exact mint or token contract and available funds for fees.".into()
                     }
                 }
+                Err(Failure::Provider | Failure::Timeout) => {
+                    blocks.push(builder("send", "send"));
+                    if russian {
+                        "Не удалось проверить перевод в сети. Открой форму и проверь данные ещё раз. Ничего не отправлено.".into()
+                    } else {
+                        "Network verification failed. Open the form to review and recheck the transfer. Nothing has been sent.".into()
+                    }
+                }
                 Err(e) => return Err(e),
             }
+        } else if let Some(summary) = crate::portfolio::defi::answer(text, fresh) {
+            dashboard = true;
+            summary
         } else if let Some(title) = heading(text) {
             dashboard = true;
             show_choices = true;

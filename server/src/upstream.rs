@@ -1,12 +1,15 @@
 use crate::{Failure, Result};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::{cell::Cell, future::Future, time::Duration};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_REQUESTS: u8 = 6;
 const MAX_TURN: Duration = Duration::from_secs(25);
 tokio::task_local! {
     static REMAINING: Cell<u8>;
+    static SCAN_SLOTS: Arc<Semaphore>;
 }
 
 // One deadline covers both phases. Each admitted turn can refresh the active
@@ -14,6 +17,28 @@ tokio::task_local! {
 // join! shares the active phase's counter. Never detach workers from this task.
 pub(super) async fn refresh<T>(turn: impl Future<Output = T>) -> T {
     REMAINING.scope(Cell::new(5), turn).await
+}
+
+// One fixed read graph per authenticated Solana refresh, within the original
+// turn deadline. It cannot consume the transfer/quote or model allowance.
+pub(super) async fn protocols<T>(reads: impl Future<Output = T>) -> T {
+    SCAN_SLOTS
+        .scope(
+            Arc::new(Semaphore::new(3)),
+            REMAINING.scope(Cell::new(20), reads),
+        )
+        .await
+}
+
+async fn scan_permit() -> Result<Option<OwnedSemaphorePermit>> {
+    let Ok(slots) = SCAN_SLOTS.try_with(Arc::clone) else {
+        return Ok(None);
+    };
+    slots
+        .acquire_owned()
+        .await
+        .map(Some)
+        .map_err(|_| Failure::Busy)
 }
 
 pub(super) async fn bounded<T>(turn: impl Future<Output = Result<T>>) -> Result<T> {
@@ -176,6 +201,8 @@ fn rpc_result(body: &str) -> Result<Value> {
 
 pub(super) async fn read(request: RequestBuilder, max: usize) -> Result<String> {
     charge()?;
+    // Admission and reading the entire body share the adapter's timeout.
+    let _slot = scan_permit().await?;
     let mut res = request.send().await.map_err(|_| Failure::Provider)?;
     if !res.status().is_success() {
         return Err(Failure::Provider);
@@ -193,6 +220,38 @@ pub(super) async fn read(request: RequestBuilder, max: usize) -> Result<String> 
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn protocol_scan_limits_bursts_without_spending_the_action_budget() {
+        bounded(async {
+            protocols(async {
+                let first = scan_permit().await?.unwrap();
+                let _second = scan_permit().await?.unwrap();
+                let _third = scan_permit().await?.unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(5), scan_permit())
+                        .await
+                        .is_err()
+                );
+                drop(first);
+                let _fourth = scan_permit().await?.unwrap();
+                for _ in 0..20 {
+                    charge()?;
+                }
+                assert!(matches!(charge(), Err(Failure::Busy)));
+                Ok::<_, Failure>(())
+            })
+            .await?;
+            assert!(scan_permit().await?.is_none());
+            for _ in 0..MAX_REQUESTS {
+                charge()?;
+            }
+            assert!(matches!(charge(), Err(Failure::Busy)));
+            Ok(())
+        })
+        .await
+        .unwrap()
+    }
 
     #[tokio::test]
     async fn concurrent_sources_share_one_bound_but_independent_turns_do_not() {

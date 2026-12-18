@@ -275,7 +275,7 @@ impl Store {
     }
 
     pub async fn save(&self, c: &Claims, mut chat: Chat, q: String, a: String) -> Result<()> {
-        if chat.history.len() >= 6 {
+        if chat.history.len() >= 24 {
             chat.history.pop_front();
         }
         chat.history.push_back((q, a));

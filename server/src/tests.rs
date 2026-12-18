@@ -748,7 +748,7 @@ async fn postgres_authentication_and_isolation() {
         store.save(&c, second, "q".into(), "a".into()).await,
         Err(Failure::Conflict)
     ));
-    for i in 0..8 {
+    for i in 0..28 {
         store
             .save(
                 &c,
@@ -760,7 +760,9 @@ async fn postgres_authentication_and_isolation() {
             .unwrap();
     }
     let old = store.current(&c, false).await.unwrap();
-    assert_eq!(old.history.len(), 6);
+    assert_eq!(old.history.len(), 24);
+    assert_eq!(old.history.front().unwrap().0, "4");
+    assert_eq!(old.history.back().unwrap().0, "27");
     let (status, replaced) = call(&r, "POST", "/v1/reset", json!({}), t).await;
     assert_eq!(status, 200);
     assert_ne!(replaced["session"], *id);

@@ -6,7 +6,7 @@ These are manually translated, quantifier-free models. Unconstrained constants r
 
 ## Session isolation
 
-The primary key in `server/schema.sql` permits at most one chat per address and installation. The model picks any existing row, any caller of `Store::current`, and an arbitrary pending write from `Store::save`. Rotation changes the session and empties the history for the selected key on reset or expiry. The update checks both identifiers, session UUID, revision and expiry. A stale completion cannot restore the previous chat. Two responses using the same snapshot cannot both commit. Successful saves preserve the six-pair bound.
+The primary key in `server/schema.sql` permits at most one chat per address and installation. The model picks any existing row, any caller of `Store::current`, and an arbitrary pending write from `Store::save`. Rotation changes the session and empties the history for the selected key on reset or expiry. The update checks both identifiers, session UUID, revision and expiry. A stale completion cannot restore the previous chat. Two responses using the same snapshot cannot both commit. Successful saves preserve the 24-pair bound.
 
 Assume PostgreSQL serializes conflicting changes to a row, UUID generation does not reuse an old session, authenticated claims identify the caller and checked SQL revision updates succeed without overflow. The model covers one transition from an arbitrary valid row. Inserts start with an empty history and a fresh ID. Deletion removes the row and a later insert uses a fresh ID. The bounds and key isolation are preserved at each such step. The model does not cover logs, backups or external provider retention.
 

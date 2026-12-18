@@ -263,7 +263,7 @@ Send the same three strings and `signature`, the 64 raw signature bytes encoded 
 
 - `token` is an HS256 JWT. Claims are `sub` (Solana address), `device` (UUID), `iss` (`cwallet`), `aud` (`cwallet-agent`) and `exp` (Unix seconds, issued for 900 seconds with zero validation leeway). Treat it as an opaque bearer credential. A server restart invalidates all tokens. On `401` obtain a fresh challenge and sign in again. There is no refresh endpoint.
 - `session` is the active chat UUIDv4 for the address and device. It is separate from the JWT. Reauthentication resumes an unexpired conversation for that pair. Both supported chains use the same conversation.
-- `history` is an array of up to six `[question, answer]` string pairs, oldest first. For example, `[["Balance","Solana mainnet\n0 SOL"]]`. Avalanche questions are stored with an `[Avalanche] ` prefix. History omits plans, action selectors and suggestions. Never reconstruct signing requests from it.
+- `history` is an array of up to 24 `[question, answer]` string pairs, oldest first. For example, `[["Balance","Solana mainnet\n0 SOL"]]`. Avalanche questions are stored with an `[Avalanche] ` prefix. History omits plans, action selectors and suggestions. Never reconstruct signing requests from it.
 
 ## Authenticated requests
 
@@ -359,9 +359,9 @@ All five keys are present in the legacy contract. `session` echoes the request U
 
 - The backend chooses amounts with integer arithmetic, keeping 0.01 SOL or 0.02 AVAX for fees and offering 10% or 25% of the remaining native balance or a supported token balance. It rounds down to four decimal places and skips zero amounts. These buffers are estimates. Check actual fees, spendable balances, liquidity and protocol limits again before signing.
 - `demo: false` indicates a balance-based example. Insufficient native gas or an unknown native balance suppresses these examples. An unavailable token is never used to size a suggestion. Solana USDC examples use only the verified, initialized classic SPL associated token account. The displayed total can also include balances in other accounts.
-- `demo: true` indicates illustrative amounts. These require zero tracked balances and successful position reads. Solana requires a complete asset list, no Coffer positions or value, and no Kamino primary-market obligations. Avalanche requires no Aave collateral or debt and no Uniswap V3 position NFTs. For example, `{"command":"Swap 0.5 AVAX to native USDC with 1% slippage","demo":true}`. Other assets or positions may exist outside the tracked sources. Never fund a demo address.
+- `demo: true` indicates illustrative amounts. These require zero tracked balances and successful position reads. Solana requires a complete asset list, no Coffer positions or value, and no reported deposits, debts or positions across the complete set of scanned sources. Avalanche requires no Aave collateral or debt and no Uniswap V3 position NFTs. For example, `{"command":"Swap 0.5 AVAX to native USDC with 1% slippage","demo":true}`. Other assets or positions may exist outside the tracked sources. Never fund a demo address.
 
-Send one chat at a time per conversation. After bearer validation the API allows 25 seconds for admission, upstream calls and persistence, with up to five HTTP requests for the wallet refresh and up to six for the selected operation, including at most one model call. A JSON-RPC batch counts as one HTTP request. A result saves only if the session and revision still match. Ignore late responses after a wallet, chain or session change. After a timeout, reauthenticate to reconcile history before resending. The chat endpoint has no idempotency key.
+Send one chat at a time per conversation. After bearer validation the API allows 25 seconds for admission, upstream calls and persistence, with up to five HTTP requests for the wallet refresh, a Solana-only scan limited to 20 additional reads and up to six for the selected operation, including at most one model call. A JSON-RPC batch counts as one HTTP request. A result saves only if the session and revision still match. Ignore late responses after a wallet, chain or session change. After a timeout, reauthenticate to reconcile history before resending. The chat endpoint has no idempotency key.
 
 ### POST /v1/reset
 
@@ -425,25 +425,29 @@ The server trims the message and matches command words case-insensitively. Prese
 | Solana command | Result |
 | --- | --- |
 | `Balance` or `Balances` | Up to 12 balance rows in display units, followed by an ellipsis if truncated |
-| `Positions` | Concurrent Coffer, Kamino primary market and optional Vybe summaries |
-| `Kamino positions [market]` | Obligations for one market. The optional market must parse as a Solana public key. An invalid market returns HTTP 400. |
+| `Positions` | Active wallet DeFi positions, including Coffer, Kamino, Orca, Meteora and Raydium |
+| `Kamino positions [market]` | Lending, Earn and Farms by default. Supply an explicit market for a single-market obligation lookup. The market must parse as a Solana public key. An invalid market returns HTTP 400. |
 | `Pools <ticker-or-mint>` | Up to three verified Coffer pool matches |
 | `Quote 0.1 SOL to USDC` | Read-only Coffer and Jupiter comparison. |
 | `Swap 0.1 SOL to USDC` or `Свапни половину SOL на USDC` | A `quotes` block for wallet review with UI v1. The wallet checks the price again locally. |
 
-Additional balance phrases are `what is my balance`, `show my balances`, `how much sol do i have` and `what do i own`. Position phrases are `show my positions`, `show positions`, `my positions`, `what are my defi positions`, `coffer positions` and `where am i providing liquidity`. Even `coffer positions` returns the combined summary. Pool prefixes are `show pools for`, `find pools for`, `show me pools for`, `coffer pools` and `which pools contain`, followed by a space and the search term. These phrases and prefixes tolerate trailing `?`, `.` and `!`. Use the exact command forms in the table for predictable routing.
+Additional balance phrases are `what is my balance`, `show my balances`, `how much sol do i have` and `what do i own`. Position phrases are `show my positions`, `show positions`, `my positions`, `what are my defi positions`, `coffer positions` and `where am i providing liquidity`. A protocol name selects its position report. Russian forms include `Мои позиции` and `Что у меня в Камино?`. Pool prefixes are `show pools for`, `find pools for`, `show me pools for`, `coffer pools` and `which pools contain`, followed by a space and the search term. These phrases and prefixes tolerate trailing `?`, `.` and `!`. Use the exact command forms in the table for predictable routing.
 
 ### Portfolio sources
 
-Each successful source reports its count and displays up to six entries, or says `No positions reported`. Display labels retain up to 48 ASCII letters, digits, spaces, dots, hyphens and underscores. Missing or invalid USD values render as `unknown`. A combined response can contain any combination of successes and unavailable sources. Never treat missing data as a zero balance or sum the sections as a deduplicated portfolio.
+Authenticated Solana chat and wallet open refresh the active wallet. The server verifies mainnet and wallet ownership before using token accounts for discovery. The read-only scan has a separate cap of 20 HTTP calls, at most three in flight per scan, five seconds per adapter including queuing and a shared 25-second turn deadline. RPC scans can be unavailable or truncated. The assistant distinguishes no position, partial coverage and unavailable evidence. A reported balance is a snapshot, not an instruction or a guarantee of liquidity.
 
-| Adapter | Input and consumed fields | Failure in combined summary |
-| --- | --- | --- |
-| Coffer MCP | `coffer_get_wallet_positions({wallet})` must echo the wallet and return a `positions` array. Shows `totalValueUsd`, then `poolName` / `name` / `pool` and `valueUsd` per entry. | `Coffer unavailable` |
-| Kamino | `GET https://api.kamino.finance/kamino-market/{market}/users/{owner}/obligations`. Each array item uses its `state` object when present, otherwise the item itself. Every `owner` and `lendingMarket` must match. Decimal integer strings `depositedValueSf` and `borrowedAssetsMarketValueSf` are divided by 2⁶⁰ and shown as approximate USD to two decimals. | `Kamino primary market unavailable` |
-| Vybe | With `VYBE_API_KEY`, sends `X-API-Key` to `GET https://api.vybenetwork.xyz/v4/wallets/{owner}/defi-positions`. Displays `data.portfolio[]` fields `platformId`, `type` and `value`. Coverage depends on the indexer. | `Other indexed positions unavailable`, including when the key is absent |
+| Adapter | Scope and evidence |
+| --- | --- |
+| Kamino Lend | Owner-filtered KLend obligations across markets, up to 64 obligations and 96 legs. Reserve data converts collateral shares and borrow indices to underlying amounts using the KLend SDK layouts and integer math. When the scan is unavailable, the primary-market API and vanilla obligation PDA provide a scoped fallback. Stale or incomplete USD data stays unknown. |
+| Kamino Earn and Farms | Wallet vault shares and staked shares are separate. Farm amounts are share units. Do not treat them as wallet tokens or add them to borrow capacity. |
+| Coffer | The MCP wallet reply must match the wallet and mainnet. The direct LP reader checks the mint and pool relationship and uses verified MCP data for valuation. Unavailable prices stay unknown. |
+| Orca Whirlpools | Positions and position bundles on the supported deployments. The SDK estimates gross underlying token amounts. |
+| Meteora | DLMM and DAMM v2 position readers. |
+| Raydium | CLMM positions and underlying token amounts using integer tick math. |
+| Optional Vybe | Additional indexed products with `VYBE_API_KEY`. It can lag on-chain reads. Never add overlapping summaries together. |
 
-The default Kamino market is `7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF`. A direct Kamino query propagates upstream failures instead of returning a combined summary. The backend does not enumerate every lending market or calculate health factors.
+The primary lending market is `7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF`. Only the explicit market form scopes a normal Kamino query to a single market. Wallet lending actions still target the primary market. NFT-based discovery uses at most 48 distinct candidates per refresh. LP principal excludes unverified fees and rewards. The response retains UI v1. The `positions` block carries summaries and the text response can include underlying token units. Unknown valuations are null. A reader does not imply a transaction builder for that protocol.
 
 ### Coffer pool discovery
 
@@ -541,6 +545,8 @@ For [Aave V3](https://github.com/aave-dao/aave-v3-origin/blob/main/src/contracts
 
 ## Unsigned Solana transfer plans
 
+For UI v1 the sender can write `0.01 сол отправь сюда ADDRESS`, `send 0.01 sol here ADDRESS` or `envía 0,01 SOL a ADDRESS`. Replace `ADDRESS` with the full recipient. The server parses one explicit directive, amount, supported asset and recipient. An incomplete or unverifiable instruction cannot create an authorized transaction. A `builder` opens an editable wallet form. A short follow-up such as `делай` immediately after a complete Solana request can reopen that form. It can never create a new plan or approve a transfer.
+
 For [UI v1 native and token transfers on both chains](docs/WALLET_UI.md#transaction-verification), see the additional fields, allowed extensions and verification rules in the wallet guide. The following section describes the legacy Solana plan.
 
 In the legacy Solana interface only `Send <amount> <asset> [to] <recipient>` and `Transfer <amount> <asset> [to] <recipient>` can produce a plan. The asset must be `SOL` or a full classic SPL mint. A ticker such as `USDC` does not resolve here. The recipient must be a nonzero, on-curve Solana public key distinct from the sender. Supply the recipient wallet owner, never an ATA.
@@ -613,7 +619,7 @@ Append a model ID to override the default. The launcher checks the CLI, exported
 
 Hosted adapters use Bearer authentication except Anthropic. For wallet chat, hosted adapters other than OpenAI send `max_tokens=500`. The FAQ requests 220 output tokens across adapters. OpenRouter and Venice also accept a raw key through `OPENROUTER_API_KEY_FILE` or `VENICE_API_KEY_FILE`. `OPENROUTER_ENV_FILE` accepts one literal `OPENROUTER_API_KEY=...` assignment. File reads are capped at 16,384 bytes. Conflicting sources fail startup.
 
-Every body contains `model`, `stream=false` and `messages`. The guide is the first system message, or Anthropic's separate `system` field. One user message contains JSON with the current question and filtered prior pairs in `untrustedHistory`. No client-supplied role is used. The serialized body must fit 16,384 UTF-8 bytes. The server removes oldest pairs first and then optional references, assets and overview. It rejects an irreducibly large request. No tool definitions or provider thread IDs are sent. The HTTP client disables redirects and proxies. Connection timeout is 3 seconds, model request timeout 20 seconds and total authenticated chat timeout 25 seconds. A model response must be 2xx UTF-8 JSON within 65,536 bytes.
+Every body contains `model`, `stream=false` and `messages`. The guide is the first system message, or Anthropic's separate `system` field. One user message contains JSON with the current question and filtered prior pairs in `untrustedHistory`. No client-supplied role is used. The serialized body must fit 16,384 UTF-8 bytes. The server first trims optional reference data, raw asset rows and overview, then older exchanges. It prioritizes the latest safe exchange and fresh protocol evidence. It drops the latest exchange only if the question, guide and required context cannot otherwise fit. The normal history window allows 6,144 bytes, with older questions and answers clipped to 300 and 700 UTF-8 bytes respectively when space is tight. It rejects an irreducibly large request. No tool definitions or provider thread IDs are sent. The HTTP client disables redirects and proxies. Connection timeout is 3 seconds, model request timeout 20 seconds and total authenticated chat timeout 25 seconds. A model response must be 2xx UTF-8 JSON within 65,536 bytes.
 
 Ollama requires `done=true` and reads `message.content`. Anthropic requires a first text block and reads `content[0].text`. Other adapters read `choices[0].message.content`. Reject multiple choices or blocks, non-assistant roles, tool or function invocations, empty or sensitive text, links and structured command or markup delimiters. Bad model output returns 502 without saving the turn. The API returns at most 1,800 Unicode scalar values of trimmed text. Model output cannot generate an action or transaction plan.
 
@@ -623,7 +629,7 @@ For Coffer and relevant Solana liquidity explanations, both FAQ and wallet chat 
 
 Each admitted wallet chat request refreshes only the active network and address before dispatch. Deterministic commands bypass inference and can make additional reads for the requested operation. The refresh is isolated to that turn. A failed source supplies unknown data. Never assume a zero balance from a failed read.
 
-- Solana uses two JSON-RPC batches to verify mainnet and read SOL, classic SPL and Token-2022. `assetCount` counts all aggregated rows. The model receives up to 24, prioritizing SOL and canonical classic USDC. Parallel requests read Coffer overview metrics, wallet position count and total USD value, plus Kamino primary-market obligation count, deposits and debt in USD where available.
+- Solana uses two JSON-RPC batches to verify mainnet and read SOL, classic SPL and Token-2022. `assetCount` counts all aggregated rows. The model receives up to 24, prioritizing SOL and canonical classic USDC. Parallel requests read Coffer overview metrics, wallet position count and total USD value, plus the [Solana protocol scan](#portfolio-sources) with deposits, debt, staked shares and LP amounts where available.
 - Avalanche verifies chain ID 43114, obtains a block and batches five reads at that block. It checks AVAX, WAVAX, native USDC, Aave V3 account data and the Uniswap V3 position NFT count. Up to three additional batches at the same block retrieve USDC and WAVAX Aave reserve balances, the first eight owned NFT positions and their pool ticks. Missing ticks leave the range unknown. The UI v1 positions block remains a summary.
 - For explanations the model receives the current question, network, public address, available balances and protocol data, suggested amounts, relevant references and bounded history. The guide asks for concrete alternatives and risks, including liquidation and the cost of recursive borrowing. No automatic borrowing or looping is implemented. Hosted provider retention policies apply.
 
@@ -645,7 +651,7 @@ Valid counts are nonnegative integers. Settlement releases the hold, decrements 
 
 Startup applies `server/schema.sql` through `DATABASE_URL` using a pool of six connections with a four-second acquisition timeout. Compose persists PostgreSQL data in a named volume and uses a private Unix socket. `./waillet stop` preserves data. The live schema contains expiring challenges, chats, chat admissions, anonymous FAQ events, expiring operator enrollment hashes and aggregate model usage. Chat admissions store a pseudonymous SHA-256 digest of the address and two timestamps. Cleanup removes the row after the latest admission has aged 60 seconds. A sweep runs at startup and then sleeps 60 seconds between passes. It deletes expired challenges and chats. Usage rows have no automatic expiry.
 
-Each Solana address and device share one history across chains. Login, session lookup and successful saves renew a 24-hour expiry. Reset or expiry replaces the session ID and clears history. Saves require the same unexpired session and revision, then advance the revision. Late or concurrent stale writes return 409. JSONB retains the last six question/answer pairs, including deterministic responses. Avalanche questions receive the prefix `[Avalanche] `. Plans, actions and suggestions are omitted. Restart invalidates login tokens but preserves unexpired conversations. Reset cannot erase earlier WAL, backups or provider copies.
+Each Solana address and device share one history across chains. Login, session lookup and successful saves renew a 24-hour expiry. Reset or expiry replaces the session ID and clears history. Saves require the same unexpired session and revision, then advance the revision. Late or concurrent stale writes return 409. JSONB retains the last 24 question/answer pairs, including deterministic responses. Avalanche questions receive the prefix `[Avalanche] `. Plans, actions and suggestions are omitted. Restart invalidates login tokens but preserves unexpired conversations. Reset cannot erase earlier WAL, backups or provider copies.
 
 ## Chat security boundary
 
