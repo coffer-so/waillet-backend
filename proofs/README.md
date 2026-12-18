@@ -33,3 +33,9 @@ Assume Telegram authenticates the update fields, the operator provided the corre
 The model starts at an arbitrary outbox selection or send completion in one running bot. Error-only summaries wait 60 seconds after the last summary, retaining pending counts. A state transition may trigger an earlier summary. Success and permanent failure impose a four-second pause. Transient failures use capped exponential backoff from five to 300 seconds, extended as needed by the normalized retry delay, even on the final attempt. Incidents retry on transient errors. Command replies stop after three attempts.
 
 Assume a single serial sender, monotonic time and completed sleeps. The modeled retry hint is already clamped to the supported positive 32-bit range. Batching uses selection time, so delivery timestamps can be closer together after a retry. The proof excludes bot restarts, scheduler precision, guaranteed delivery and other bot instances or API methods.
+
+## Watcher health
+
+Two independently sampled file ages represent the API checker and Telegram long poll. The health probe succeeds exactly when both markers are readable, in the past or present, and younger than their respective deadlines. The API checker marks a completed probe regardless of API availability. The Telegram worker marks only validated updates responses, including an empty update list after a successful long poll.
+
+The model assumes private tmpfs, correct file timestamps and the two reviewed write sites. It allows negative ages after a clock correction. The result describes observed progress at the time of each read. It does not certify external delivery or wake a suspended machine.

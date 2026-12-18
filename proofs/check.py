@@ -55,7 +55,17 @@ BINDINGS = {
         "SELECT count(DISTINCT address),count(*),"
         "(extract(epoch from pg_postmaster_start_time())*1000000)::bigint FROM chats WHERE expires_at>now()",
     ],
+    "server/src/bin/telegram/heartbeat.rs": [
+        "fs::metadata(path).and_then(|file| file.modified()).is_ok_and(|at| {"
+        "SystemTime::now().duration_since(at).is_ok_and(|age| age < max_age)})",
+        "fresh(watch, Duration::from_secs(20)) && fresh(poll, Duration::from_secs(75))",
+        "i32::from(!healthy(Path::new(WATCH), Path::new(POLL)))",
+    ],
     "server/src/bin/telegram.rs": [
+        'bot.updates(name, &mut self.offset, state).await?;heartbeat::mark_poll();',
+        'state.lock().unwrap().probe(value, started.elapsed());heartbeat::mark_watch();',
+        'if std::env::args().nth(1).as_deref()==Some("--health")'
+        '{std::process::exit(heartbeat::status());}',
         "||chat<=0||chat.unsigned_abs()>=1<<52{return None;}",
         ".no_proxy().redirect(Policy::none())",
         'if msg["chat"]["type"]!="private"||msg["chat"]["id"].as_i64()!=Some(chat)'
@@ -122,6 +132,17 @@ MUTATIONS = {
         ("recipient () Int owner", "recipient () Int sender"),
         ('"database" "unknown"', '"database" payload'),
         ('(ite (known k) k "unknown")', "k"),
+    ],
+    "watcher-health": [
+        ("(and watchAlive pollAlive)", "(or watchAlive pollAlive)"),
+        ("(and watchVisible ", "(and true "),
+        ("(and pollVisible ", "(and true "),
+        ("(>= watchAge 0)", "true"),
+        ("(>= pollAge 0)", "true"),
+        ("(< watchAge 20000000000)", "(<= watchAge 20000000000)"),
+        ("(< pollAge 75000000000)", "(<= pollAge 75000000000)"),
+        ("Bool probeCompleted)", "Bool (and probeCompleted apiAvailable))"),
+        ("Bool updatesValidated)", "Bool identityValidated)"),
     ],
     "alert-rate": [
         ("(< age 60)", "(< age 59)"),

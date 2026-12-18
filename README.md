@@ -44,6 +44,16 @@ API counters and recent events restart with the process. CPU is measured between
 
 The watcher reports API outages and restarts, database outages and restarts, missing local models, exhausted budgets, 5xx responses, sweep errors and failed integrations. It reports recovery on state transitions. Startup allows 15 seconds for the first API connection. Ongoing error bursts are summarized once a minute. Sends are spaced by at least four seconds. Transient failures honor Telegram retry delays. Pending alerts live in memory. An external monitor is needed for loss of the Mac, Docker, the watcher itself or network connectivity. Docker retains three 10 MB log files per service. Wallet data, user input, raw exception messages, headers and request URLs are excluded from application events.
 
+### Monitoring interruptions
+
+Check all three services with `docker compose --profile telegram ps`. The Telegram container runs `telegram --health` without accessing secrets, opening an API listener or starting another poll. Two empty files on a private tmpfs track progress. The most recent completed API check must be less than 20 seconds old and the most recent valid Telegram long poll less than 75 seconds old. A completed check of a failed API counts as progress so the watcher can keep reporting the outage. Docker marks stale workers unhealthy after two failed checks following the startup grace period. A health status alone does not restart a container.
+
+The bot retries polling with increasing delays from 5 to 60 seconds and honors longer Telegram retry instructions. Rejected requests trigger an immediate critical event, a five-minute wait and a new bot identity check. Three consecutive failures or 60 seconds of interrupted polling also trigger a critical event. A valid long poll clears the incident and triggers one recovery notice. Short interruptions stay in local logs. Delivery can be delayed while Telegram is unreachable.
+
+An asleep Mac cannot process requests or deliver alerts. After waking, check `docker compose logs --since 15m telegram` for `telegram_poll_failed`, `telegram_poll_critical` or `telegram_poll_recovered`. The bot keeps the update offset through reconnects within a process.
+
+### Token accounting
+
 The daily admission budget defaults to 1,000,000 tokens across the service. Change `WAILLET_DAILY_TOKEN_LIMIT` and recreate the API. PostgreSQL reserves capacity atomically before a model call and records reported usage against its original UTC day. Ollama holds 8,552 tokens per call. Remote calls reserve serialized request bytes plus 2,048 tokens. Calls can be refused if the remaining amount cannot cover this estimate. Missing measurements or interrupted calls leave a hold until the next UTC day. Actual measured usage can exceed the estimate. The local balance is independent of provider credits or subscription limits. Deterministic wallet commands do not call the model.
 
 ## Native development

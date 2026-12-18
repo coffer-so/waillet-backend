@@ -1,4 +1,7 @@
 //! Standalone, read-only operations bot. Only the internal snapshot is queried.
+#[path = "telegram/heartbeat.rs"]
+mod heartbeat;
+
 use cwallet_backend::monitor::{Event, Snapshot};
 use reqwest::{redirect::Policy, Client, Response};
 use serde::de::DeserializeOwned;
@@ -9,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::time::{interval, sleep, MissedTickBehavior};
+use tokio::time::{interval, sleep, sleep_until, MissedTickBehavior};
 use uuid::Uuid;
 
 const SNAPSHOT: &str = "http://api:9090/snapshot";
@@ -21,7 +24,7 @@ struct Bot {
     chat: i64,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Failure {
     Retry(u64),
     Permanent,
@@ -301,15 +304,24 @@ struct Outbox {
 
 type Shared = Arc<Mutex<Outbox>>;
 
+// Keep only the newest occurrence of each fixed transition. A flapping
+// dependency cannot evict an unrelated incident while delivery is offline.
+fn queue_change(changes: &mut Vec<&'static str>, message: &'static str) {
+    changes.retain(|line| *line != message);
+    changes.push(message);
+}
+
 impl Outbox {
+    fn probe(&mut self, current: Option<Snapshot>, since_start: Duration) {
+        // Compose may still be starting PostgreSQL on a cold boot.
+        if current.is_some() || self.previous.is_some() || since_start >= Duration::from_secs(15) {
+            self.observe(current);
+        }
+    }
+
     fn observe(&mut self, current: Option<Snapshot>) {
         self.latest = current;
-        // Keep only the newest occurrence of each fixed transition, in chronological
-        // order. A flapping dependency cannot evict an unrelated incident.
-        let mut queue = |message| {
-            self.changes.retain(|line| *line != message);
-            self.changes.push(message);
-        };
+        let mut queue = |message| queue_change(&mut self.changes, message);
         let mut transition = |prior: &mut bool, down: bool, failure, recovery| {
             if *prior != down {
                 *prior = down;
@@ -409,36 +421,115 @@ async fn watch(client: &Client, url: &str, state: &Shared) {
     loop {
         ticks.tick().await;
         let value = snapshot(client, url).await;
-        let mut out = state.lock().unwrap();
-        // Compose may still be starting PostgreSQL on a cold boot.
-        if value.is_some() || out.previous.is_some() || started.elapsed() >= Duration::from_secs(15)
-        {
-            out.observe(value);
+        state.lock().unwrap().probe(value, started.elapsed());
+        heartbeat::mark_watch();
+    }
+}
+
+const POLL_GRACE: Duration = Duration::from_secs(60);
+const POLL_DOWN: &str = "CRITICAL Telegram polling unavailable";
+const POLL_UP: &str = "RECOVERED Telegram polling";
+
+#[derive(Default)]
+struct Poller {
+    name: Option<String>,
+    offset: i64,
+    since: Option<Instant>,
+    failures: u32,
+    alerted: bool,
+}
+
+impl Poller {
+    async fn receive(&mut self, bot: &Bot, state: &Shared) -> Result<(), Failure> {
+        let name = match &self.name {
+            Some(name) => name,
+            None => self.name.insert(bot.username().await?),
+        };
+        // Only a valid getUpdates response can resolve an outage.
+        bot.updates(name, &mut self.offset, state).await?;
+        heartbeat::mark_poll();
+        Ok(())
+    }
+
+    fn escalate(&mut self, out: &mut Outbox) {
+        self.alerted = true;
+        eprintln!("telegram_poll_critical");
+        queue_change(&mut out.changes, POLL_DOWN);
+    }
+
+    async fn wait_until_retry(&mut self, retry_at: Instant, state: &Shared) {
+        // A server-directed delay may exceed the incident threshold. Escalate
+        // locally on time, without shortening the requested polling pause.
+        if let Some(since) = self.since {
+            let at = since + POLL_GRACE;
+            if !self.alerted && at <= retry_at {
+                sleep_until(at.into()).await;
+                self.escalate(&mut state.lock().unwrap());
+            }
         }
+        sleep_until(retry_at.into()).await;
+    }
+
+    fn outcome(
+        &mut self,
+        result: Result<(), Failure>,
+        now: Instant,
+        out: &mut Outbox,
+    ) -> Option<Duration> {
+        let delay = match result {
+            Err(error) => {
+                if self.since.is_none() {
+                    eprintln!("telegram_poll_failed");
+                    self.since = Some(now);
+                }
+                let backoff = (5_u64 << self.failures.min(4)).min(60);
+                self.failures = self.failures.saturating_add(1);
+                Some(Duration::from_secs(match error {
+                    Failure::Retry(minimum) => backoff.max(minimum),
+                    Failure::Permanent => {
+                        // Recheck identity after a slow retry without losing the offset.
+                        self.name = None;
+                        300
+                    }
+                }))
+            }
+            Ok(()) => None,
+        };
+        let since = self.since?;
+        // A single long outage may end before a second failed request.
+        if !self.alerted
+            && (self.failures >= 3
+                || now.duration_since(since) >= POLL_GRACE
+                || matches!(result, Err(Failure::Permanent)))
+        {
+            self.escalate(out);
+        }
+        if delay.is_none() {
+            println!("telegram_poll_recovered failures={}", self.failures);
+            if self.alerted {
+                queue_change(&mut out.changes, POLL_UP);
+            }
+            self.since = None;
+            self.failures = 0;
+            self.alerted = false;
+        }
+        delay
     }
 }
 
 async fn poll(bot: &Bot, state: &Shared) {
-    let mut name: Option<String> = None;
-    let mut offset = 0;
+    let mut poller = Poller::default();
+    let mut ready = false;
     loop {
-        let result = match &name {
-            Some(username) => bot.updates(username, &mut offset, state).await,
-            None => bot.username().await.map(|n| {
-                println!("telegram_ready");
-                name = Some(n);
-            }),
-        };
-        match result {
-            Ok(()) => {}
-            Err(Failure::Retry(delay)) => {
-                eprintln!("telegram_poll_failed");
-                sleep(Duration::from_secs(delay)).await;
-            }
-            Err(Failure::Permanent) => {
-                eprintln!("telegram_poll_rejected");
-                return;
-            }
+        let result = poller.receive(bot, state).await;
+        if !ready && result.is_ok() {
+            println!("telegram_ready");
+            ready = true;
+        }
+        let now = Instant::now();
+        let delay = poller.outcome(result, now, &mut state.lock().unwrap());
+        if let Some(duration) = delay {
+            poller.wait_until_retry(now + duration, state).await;
         }
     }
 }
@@ -483,6 +574,9 @@ async fn deliver(bot: &Bot, state: &Shared) {
 #[tokio::main]
 async fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("telegram_panic")));
+    if std::env::args().nth(1).as_deref() == Some("--health") {
+        std::process::exit(heartbeat::status());
+    }
     let token = fs::read_to_string("/run/secrets/telegram_token").unwrap_or_default();
     let chat = fs::read_to_string("/run/secrets/telegram_chat_id").unwrap_or_default();
     let Some(bot) = Bot::new(&token, &chat) else {
@@ -664,9 +758,9 @@ mod tests {
         for cmd in ["/chats", "/users", "/stats", "/usage"] {
             let body = render(cmd, Some(&s));
             assert!(body.contains("unknown"));
-            assert!(
-                !body.contains("Users 18") && !body.contains("Chats 6") && !body.contains("10/50")
-            );
+            assert!(!body.contains("Users 18"));
+            assert!(!body.contains("Chats 6"));
+            assert!(!body.contains("10/50"));
         }
     }
 
@@ -761,7 +855,9 @@ mod tests {
         });
         q.observe(Some(s.clone()));
         let first = q.alert(now).unwrap();
-        assert!(first.contains("3 new errors") && first.contains("rpc") && first.contains("503"));
+        assert!(first.contains("3 new errors"));
+        assert!(first.contains("rpc"));
+        assert!(first.contains("503"));
         q.observe(Some(s.clone()));
         assert!(q.alert(now).is_none());
         s.errors = 5;
@@ -773,12 +869,14 @@ mod tests {
         assert_eq!(q.next(now).unwrap(), ("reply".into(), false));
         assert!(q.alert(now).is_none());
         let next = q.alert(now + Duration::from_secs(60)).unwrap();
-        assert!(next.contains("5 new errors") && !next.contains("secret"));
+        assert!(next.contains("5 new errors"));
+        assert!(!next.contains("secret"));
         s.instance = Uuid::new_v4();
         s.errors = 2;
         q.observe(Some(s));
         let restarted = q.alert(now + Duration::from_secs(65)).unwrap();
-        assert!(restarted.contains("restarted") && restarted.contains("2 new errors"));
+        assert!(restarted.contains("restarted"));
+        assert!(restarted.contains("2 new errors"));
     }
 
     async fn local_bot(router: Router) -> Bot {
@@ -836,24 +934,189 @@ mod tests {
         assert!(state.lock().unwrap().replies.is_empty());
     }
 
+    #[test]
+    fn startup_probe_grace_and_missing_budget() {
+        let mut out = Outbox::default();
+        let now = Instant::now();
+        out.probe(None, Duration::from_secs(14));
+        assert!(out.alert(now).is_none());
+        out.probe(None, Duration::from_secs(15));
+        assert_eq!(out.alert(now).unwrap(), "CRITICAL API unavailable");
+        let s = Snapshot {
+            db_ok: true,
+            ..Default::default()
+        };
+        assert!(render("/stats", Some(&s)).contains("local budget unknown"));
+        out.probe(Some(s), Duration::ZERO);
+        assert_eq!(out.alert(now).unwrap(), "RECOVERED API");
+        out.probe(None, Duration::ZERO);
+        assert_eq!(out.alert(now).unwrap(), "CRITICAL API unavailable");
+    }
+
+    #[test]
+    fn repeated_poll_failures_raise_one_incident_and_back_off_until_recovered() {
+        let mut out = Outbox::default();
+        let mut poller = Poller::default();
+        let now = Instant::now();
+        let transient = Err(Failure::Retry(5));
+        assert!(poller.outcome(Ok(()), now, &mut out).is_none());
+        for (sec, delay) in [(0, 5), (5, 10), (15, 20), (35, 40), (75, 60), (135, 60)] {
+            let at = now + Duration::from_secs(sec);
+            assert_eq!(
+                poller.outcome(transient, at, &mut out),
+                Some(Duration::from_secs(delay))
+            );
+            assert_eq!(out.alert(at).as_deref(), (sec == 15).then_some(POLL_DOWN));
+        }
+        let at = now + Duration::from_secs(195);
+        assert!(poller.outcome(Ok(()), at, &mut out).is_none());
+        assert_eq!(out.alert(at).as_deref(), Some(POLL_UP));
+        assert!(poller.outcome(Ok(()), at, &mut out).is_none());
+        assert!(out.alert(at).is_none());
+        assert_eq!(
+            poller.outcome(transient, at, &mut out),
+            Some(Duration::from_secs(5))
+        );
+        assert!(out.alert(at).is_none());
+    }
+
+    #[test]
+    fn polling_recovery_groups_short_glitches_and_retains_long_retry_after() {
+        let mut out = Outbox::default();
+        let mut poller = Poller::default();
+        let start = Instant::now();
+        for sec in [0, 5] {
+            poller.outcome(
+                Err(Failure::Retry(5)),
+                start + Duration::from_secs(sec),
+                &mut out,
+            );
+        }
+        let t = start + Duration::from_secs(59);
+        poller.outcome(Ok(()), t, &mut out);
+        assert!(out.alert(t).is_none());
+        assert_eq!(poller.failures, 0);
+        assert_eq!(
+            poller.outcome(Err(Failure::Retry(120)), t, &mut out),
+            Some(Duration::from_secs(120))
+        );
+        let recovered = t + Duration::from_secs(120);
+        poller.outcome(Ok(()), recovered, &mut out);
+        assert_eq!(
+            out.alert(recovered).unwrap(),
+            format!("{POLL_DOWN}\n{POLL_UP}")
+        );
+        let down = recovered + Duration::from_secs(60);
+        poller.outcome(Err(Failure::Retry(60)), recovered, &mut out);
+        poller.outcome(Err(Failure::Retry(5)), down, &mut out);
+        assert_eq!(out.alert(down).as_deref(), Some(POLL_DOWN));
+    }
+
     #[tokio::test]
-    async fn poll_retries_temporary_conflicts_and_stops_on_permanent_rejection() {
+    async fn long_poll_throttle_escalates_before_retry_without_a_second_request() {
+        let state = Shared::default();
+        let mut poller = Poller::default();
+        let at = Instant::now() - Duration::from_secs(301);
+        let delay = poller
+            .outcome(Err(Failure::Retry(300)), at, &mut state.lock().unwrap())
+            .unwrap();
+        assert_eq!(delay, Duration::from_secs(300));
+        assert!(state.lock().unwrap().changes.is_empty());
+        poller.wait_until_retry(at + delay, &state).await;
+        assert_eq!(state.lock().unwrap().changes, [POLL_DOWN]);
+        poller.wait_until_retry(at + delay, &state).await;
+        let mut out = state.lock().unwrap();
+        poller.outcome(Ok(()), at + delay, &mut out);
+        assert_eq!(out.changes, [POLL_DOWN, POLL_UP]);
+    }
+
+    #[tokio::test]
+    async fn rejected_poll_revalidates_identity_and_resumes_at_same_offset() {
+        let names = Arc::new(Mutex::new(VecDeque::from(["Before", "After", "After"])));
+        let updates = Arc::new(Mutex::new(VecDeque::from([
+            json!({"ok":true,"result":[update("/stats@Before")]}),
+            json!({"ok":false,"error_code":401}),
+            json!({"ok":false,"error_code":409}),
+            json!({"ok":true,"result":[update("/stats@Before"),{"update_id":i64::MAX},
+                        {"update_id":9,"message":update("/help@After")["message"]}]}),
+        ])));
         let bot = local_bot(
             Router::new()
-                .route("/getMe", post(|| async { StatusCode::UNAUTHORIZED }))
-                .route("/getUpdates", post(|| async { StatusCode::CONFLICT })),
+                .route(
+                    "/getMe",
+                    post(move || async move {
+                        let name = names.lock().unwrap().pop_front().unwrap();
+                        Json(json!({"ok":true,"result":{"is_bot":true,"username":name}}))
+                    }),
+                )
+                .route(
+                    "/getUpdates",
+                    post(move |Json(p): Json<Value>| async move {
+                        let mut responses = updates.lock().unwrap();
+                        assert_eq!(p["offset"], if responses.len() == 4 { 0 } else { 6 });
+                        Json(responses.pop_front().unwrap())
+                    }),
+                ),
         )
         .await;
+        let mut poller = Poller::default();
         let state = Shared::default();
-        timeout(Duration::from_secs(2), poll(&bot, &state))
-            .await
-            .unwrap();
-        let mut offset = 0;
+        let now = Instant::now();
+        for (sec, expected) in [(0, None), (1, Some(300)), (301, Some(30)), (331, None)] {
+            let at = now + Duration::from_secs(sec);
+            let result = poller.receive(&bot, &state).await;
+            let mut out = state.lock().unwrap();
+            assert_eq!(
+                poller.outcome(result, at, &mut out),
+                expected.map(Duration::from_secs)
+            );
+            assert_eq!(
+                out.alert(at).as_deref(),
+                match sec {
+                    1 => Some(POLL_DOWN),
+                    331 => Some(POLL_UP),
+                    _ => None,
+                }
+            );
+        }
+        let out = state.lock().unwrap();
+        assert_eq!(poller.offset, 10);
+        assert_eq!(out.replies.len(), 2);
+        assert_eq!(out.replies.back().unwrap(), HELP);
+    }
+
+    #[tokio::test]
+    async fn polling_rejects_bad_identity_and_conflicting_updates() {
+        let names = Arc::new(Mutex::new(VecDeque::from([
+            json!({"ok":true,"result":{"is_bot":true,"username":""}}),
+            json!({"ok":true,"result":{"is_bot":false,"username":"invalid"}}),
+            json!({"ok":true,"result":null}),
+            json!({"ok":false,"error_code":502}),
+        ])));
+        let bot = local_bot(
+            Router::new()
+                .route(
+                    "/getMe",
+                    post(move || async move { Json(names.lock().unwrap().pop_front().unwrap()) }),
+                )
+                .route("/getUpdates", post(|| async { StatusCode::CONFLICT }))
+                .route("/oversize", post(|| async { "x".repeat(1024 * 1024 + 1) })),
+        )
+        .await;
+        let mut poller = Poller::default();
+        let state = Shared::default();
+        for _ in 0..4 {
+            assert_eq!(poller.receive(&bot, &state).await, Err(Failure::Retry(5)));
+        }
         assert_eq!(
-            bot.updates("OpsBot", &mut offset, &state).await,
+            bot.call("oversize", json!({})).await,
+            Err(Failure::Retry(5))
+        );
+        assert_eq!(
+            bot.updates("OpsBot", &mut poller.offset, &state).await,
             Err(Failure::Retry(30))
         );
-        assert_eq!(offset, 0);
+        assert_eq!(poller.offset, 0);
     }
 
     #[tokio::test]

@@ -58,7 +58,7 @@ impl Memory {
             || (chat
                 && list
                     .iter()
-                    .filter(|(_, net, owner)| *net == ip || (chat && address == owner.as_deref()))
+                    .filter(|(_, net, owner)| *net == ip || address == owner.as_deref())
                     .count()
                     >= 30)
         {
@@ -66,5 +66,86 @@ impl Memory {
         }
         list.push_back((now, ip, address.map(str::to_owned)));
         Ok(slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(n: u8) -> IpAddr {
+        [192, 0, 2, n].into()
+    }
+
+    #[test]
+    fn unrelated_wallets_share_burst_capacity_but_not_read_slots() {
+        let limits = Memory::new();
+        for n in 1..=20 {
+            drop(
+                limits
+                    .reserve(peer(n), Some(&format!("wallet-{n}")))
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            limits.reserve(peer(21), Some("next")),
+            Err(Failure::Busy)
+        ));
+        let reads: Vec<_> = (1..=8)
+            .map(|n| limits.reserve(peer(n), None).unwrap())
+            .collect();
+        assert!(matches!(limits.reserve(peer(9), None), Err(Failure::Busy)));
+        drop(reads);
+        drop(limits.reserve(peer(9), None).unwrap());
+    }
+
+    #[test]
+    fn daily_caps_survive_minute_rollover_then_expire() {
+        let limits = Memory::new();
+        let now = Instant::now();
+        // Thirty valid calls distributed over six previous minute windows.
+        for minute in (1..=6).rev() {
+            for _ in 0..5 {
+                limits.chat.lock().unwrap().push_back((
+                    now - MINUTE * minute,
+                    peer(1),
+                    Some("owner".into()),
+                ));
+            }
+        }
+        assert!(matches!(
+            limits.reserve(peer(2), Some("owner")),
+            Err(Failure::Busy)
+        ));
+        assert!(matches!(
+            limits.reserve(peer(1), Some("other")),
+            Err(Failure::Busy)
+        ));
+        drop(limits.reserve(peer(2), Some("other")).unwrap());
+        {
+            let mut list = limits.chat.lock().unwrap();
+            list.clear();
+            for n in (1..=1000).rev() {
+                list.push_back((now - MINUTE * n, peer((n % 200) as u8), Some(n.to_string())));
+            }
+        }
+        assert!(matches!(
+            limits.reserve(peer(210), Some("new")),
+            Err(Failure::Busy)
+        ));
+        limits.chat.lock().unwrap().front_mut().unwrap().0 = now - DAY;
+        drop(limits.reserve(peer(210), Some("new")).unwrap());
+        assert_eq!(limits.chat.lock().unwrap().len(), 1000);
+        // Read fixtures use a shorter window and collapse mapped IPv4 addresses.
+        for _ in 0..30 {
+            drop(limits.reserve(peer(1), None).unwrap());
+        }
+        let mapped = "::ffff:192.0.2.1".parse().unwrap();
+        assert!(matches!(limits.reserve(mapped, None), Err(Failure::Busy)));
+        for row in limits.reads.lock().unwrap().iter_mut() {
+            row.0 = now - MINUTE;
+        }
+        drop(limits.reserve(mapped, None).unwrap());
+        assert_eq!(limits.reads.lock().unwrap().len(), 1);
     }
 }

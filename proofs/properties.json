@@ -18,5 +18,9 @@
   "alert-rate": {
     "domain": "proofs/alerts.smt2",
     "violation": "proofs/alerts-violation.smt2"
+  },
+  "watcher-health": {
+    "domain": "proofs/watcher.smt2",
+    "violation": "proofs/watcher-violation.smt2"
   }
 }

@@ -1,8 +1,8 @@
 use std::{env, io, net::SocketAddr, process::ExitCode, time::Duration};
 use tokio::net::TcpListener;
 
-async fn ready(url: &str) -> bool {
-    let Ok(http) = reqwest::Client::builder()
+async fn ready(url: &str, client: reqwest::ClientBuilder) -> bool {
+    let Ok(http) = client
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
@@ -31,9 +31,12 @@ async fn shutdown() {
     println!(r#"{{"level":"info","event":"shutdown"}}"#);
 }
 
+fn listener_address(configured: Option<String>, default_port: u16) -> String {
+    configured.unwrap_or_else(|| format!("127.0.0.1:{default_port}"))
+}
+
 fn bind_address() -> io::Result<SocketAddr> {
-    env::var("WAILLET_BIND")
-        .unwrap_or_else(|_| "127.0.0.1:8787".into())
+    listener_address(env::var("WAILLET_BIND").ok(), 8787)
         .parse()
         .map_err(|_| io::Error::other("Invalid WAILLET_BIND"))
 }
@@ -45,9 +48,10 @@ async fn run() -> io::Result<()> {
     )?;
     let (api, metrics) = cwallet_backend::routers(&url, &config).await?;
     let socket = TcpListener::bind(bind_address()?).await?;
-    let private = TcpListener::bind(
-        env::var("WAILLET_METRICS_BIND").unwrap_or_else(|_| "127.0.0.1:9090".into()),
-    )
+    let private = TcpListener::bind(listener_address(
+        env::var("WAILLET_METRICS_BIND").ok(),
+        9090,
+    ))
     .await?;
     println!(r#"{{"level":"info","event":"startup"}}"#);
     let serve = axum::serve(
@@ -79,7 +83,12 @@ async fn main() -> ExitCode {
                 address.set_ip(std::net::Ipv6Addr::LOCALHOST.into());
             }
         }
-        return if ready(&format!("http://{address}/ready")).await {
+        return if ready(
+            &format!("http://{address}/ready"),
+            reqwest::Client::builder(),
+        )
+        .await
+        {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -95,16 +104,34 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_listeners_stay_on_loopback() {
+        for port in [8787, 9090] {
+            assert_eq!(listener_address(None, port), format!("127.0.0.1:{port}"));
+            assert_eq!(listener_address(Some("[::1]:0".into()), port), "[::1]:0");
+        }
+    }
+
     #[tokio::test]
     async fn healthcheck_requires_no_content() {
         use axum::{http::StatusCode, routing::get, Router};
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", socket.local_addr().unwrap());
-        let router = Router::new().route("/ok", get(|| async { StatusCode::NO_CONTENT }));
+        let router = Router::new()
+            .route("/ok", get(|| async { StatusCode::NO_CONTENT }))
+            .route(
+                "/redirect",
+                get(|| async { axum::response::Redirect::temporary("/ok") }),
+            );
         let runner = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
-        assert!(ready(&format!("{base}/ok")).await);
-        assert!(!ready(&format!("{base}/missing")).await);
-        assert!(!ready("malformed").await);
+        let ok = format!("{base}/ok");
+        assert!(ready(&ok, reqwest::Client::builder()).await);
+        for path in ["missing", "redirect"] {
+            assert!(!ready(&format!("{base}/{path}"), reqwest::Client::builder()).await);
+        }
+        assert!(!ready("malformed", reqwest::Client::builder()).await);
+        let invalid_client = reqwest::Client::builder().user_agent("invalid\nheader");
+        assert!(!ready(&ok, invalid_client).await);
         runner.abort();
     }
 }

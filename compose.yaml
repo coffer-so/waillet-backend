@@ -75,8 +75,18 @@ services:
   telegram:
     <<: *runtime
     profiles: [telegram]
+    init: true
     command: ["telegram"]
     user: "${WAILLET_BOT_UID:-501}:10001"
+    tmpfs:
+      - /run/waillet-monitor:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=${WAILLET_BOT_UID:-501},gid=10001
+    healthcheck:
+      test: ["CMD", "telegram", "--health"]
+      start_period: 40s
+      start_interval: 5s
+      interval: 15s
+      timeout: 3s
+      retries: 2
     secrets:
       - telegram_token
       - telegram_chat_id

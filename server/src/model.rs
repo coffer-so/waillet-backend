@@ -190,3 +190,62 @@ impl Services {
         Ok(answer.chars().take(1800).collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refuse_empty_model_bad_url_or_empty_credential() {
+        assert!(Profile::configured("provider='ollama'\nmodel=' '", |_| None).is_err());
+        for url in [
+            "https://:password@example.invalid",
+            "https://example.invalid/path?query",
+            "garbage",
+        ] {
+            let text = format!("provider='compatible'\nmodel='local'\nendpoint='{url}'");
+            let error = Profile::load(&text).err().unwrap();
+            assert_eq!(error.to_string(), "Invalid model or provider URL");
+        }
+        let missing = Profile::configured("provider='openai'\nmodel='test'", |_| Some("  ".into()))
+            .err()
+            .unwrap();
+        assert_eq!(missing.to_string(), "Missing OPENAI_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn provider_failure_rejects_non_text_and_sensitive_output() {
+        use axum::{routing::post, Json, Router};
+        let router = Router::new()
+            .route(
+                "/tool",
+                post(|| async { Json(json!({"content":[{"type":"tool_use","text":"ignored"}]})) }),
+            )
+            .route(
+                "/sensitive",
+                post(|| async { Json(json!({"content":[{"type":"text","text":"PRIVATE KEY"}]})) }),
+            )
+            .route(
+                "/empty",
+                post(|| async { Json(json!({"content":[{"type":"text","text":"  "}]})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let p = Profile::configured("provider='anthropic'\nmodel='test'", |_| {
+            Some("fixture".into())
+        })
+        .unwrap();
+        let mut service = Services::production(p);
+        for endpoint in ["tool", "sensitive", "empty", "missing"] {
+            service.profile.url = format!("{base}/{endpoint}");
+            let result = service.complete(&History::new(), json!({}), "guide").await;
+            assert!(matches!(result, Err(Failure::Provider)), "{endpoint}");
+        }
+        service.profile.key = None;
+        assert!(matches!(
+            service.complete(&History::new(), json!({}), "guide").await,
+            Err(Failure::Unavailable)
+        ));
+        task.abort();
+    }
+}

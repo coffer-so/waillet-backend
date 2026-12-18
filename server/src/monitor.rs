@@ -149,8 +149,7 @@ impl Monitor {
         self.record(kind, 503, 0, None)
     }
 
-    fn snapshot(&self) -> Snapshot {
-        let (rss_mb, cpu) = resources();
+    fn snapshot(&self, (rss_mb, cpu): (Option<u64>, Option<u64>)) -> Snapshot {
         let mut c = self.counters.lock().unwrap();
         let uptime_s = self.start.elapsed().as_secs();
         let mut requests = 0;
@@ -202,13 +201,15 @@ fn stat(source: &str, key: &str) -> Option<u64> {
 }
 
 fn resources() -> (Option<u64>, Option<u64>) {
-    let rss = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|v| stat(&v, "VmRSS:"));
-    let cpu = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat")
-        .ok()
-        .and_then(|v| stat(&v, "usage_usec"));
-    (rss.map(|k| k / 1024), cpu)
+    let status = std::fs::read_to_string("/proc/self/status");
+    let cpu = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat");
+    parse_resources(status.as_deref().ok(), cpu.as_deref().ok())
+}
+
+fn parse_resources(status: Option<&str>, cpu: Option<&str>) -> (Option<u64>, Option<u64>) {
+    let rss = status.and_then(|v| stat(v, "VmRSS:"));
+    let micros = cpu.and_then(|v| stat(v, "usage_usec"));
+    (rss.map(|k| k / 1024), micros)
 }
 
 struct Inflight(Arc<Monitor>);
@@ -312,7 +313,7 @@ async fn snapshot(
     State(s): State<App>,
 ) -> ([(header::HeaderName, &'static str); 1], Json<Snapshot>) {
     let pool = &s.store.pool;
-    let mut v = s.services.monitor.snapshot();
+    let mut v = s.services.monitor.snapshot(resources());
     v.pool_max = pool.options().get_max_connections().into();
     v.pool_busy = u64::from(pool.size()).saturating_sub(pool.num_idle() as u64);
     let (db, model) = tokio::join!(
@@ -357,7 +358,7 @@ mod tests {
         for _ in 0..15 {
             m.record("chat", 429, 10, Some(Uuid::new_v4()));
         }
-        let v = m.snapshot();
+        let v = m.snapshot((None, None));
         assert_eq!(v.logs.len(), 12);
         assert_eq!(v.rejected, 15);
         assert_eq!(v.requests_60s, 15);
@@ -382,5 +383,78 @@ mod tests {
             cpu_delta(&mut c, t + Duration::from_secs(2), 500_100),
             Some(25.0)
         );
+    }
+    #[test]
+    fn resources_survive_missing_files_reset_and_stale_activity() {
+        let linux = parse_resources(Some("VmRSS: 5632 kB"), Some("usage_usec 250"));
+        assert_eq!(linux, (Some(5), Some(250)));
+        assert_eq!(parse_resources(None, None), (None, None));
+        assert_eq!(
+            parse_resources(Some("VmRSS: ? kB"), Some("usage_usec -1")),
+            (None, None)
+        );
+        assert_eq!(
+            parse_resources(Some("VmRSS: 1024 kB"), None),
+            (Some(1), None)
+        );
+        let m = Monitor {
+            start: Instant::now() - Duration::from_secs(90),
+            ..Default::default()
+        };
+        m.counters.lock().unwrap().recent.push_back(Bucket {
+            second: 20,
+            requests: 12,
+            errors: 4,
+            ms: 600,
+        });
+        let first = m.snapshot(linux);
+        assert!(first.cpu_pct.is_none());
+        assert_eq!(first.rss_mb, Some(5));
+        assert_eq!(
+            (first.requests_60s, first.errors_60s, first.avg_ms),
+            (0, 0, 0)
+        );
+        m.counters.lock().unwrap().cpu = Some((Instant::now() - Duration::from_secs(1), 250));
+        assert_eq!(m.snapshot((None, Some(1))).cpu_pct, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn discovery_requires_an_installed_model_and_a_bounded_response() {
+        use crate::{model::Profile, Services};
+        use axum::extract::Path;
+        let models = Router::new().route(
+            "/{fixture}/api/tags",
+            get(|Path(fixture): Path<String>| async move {
+                match fixture.as_str() {
+                    "exact" => r#"{"models":[{"name":"test"}]}"#.into(),
+                    "default" => r#"{"models":[{"name":"test:latest"}]}"#.into(),
+                    "other" => r#"{"models":[{"name":"test:other"}]}"#.into(),
+                    "invalid" => "{".into(),
+                    "oversize" => " ".repeat(262145),
+                    _ => "{}".into(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, models).await.unwrap() });
+        let db = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+        for fixture in [
+            "exact", "default", "other", "invalid", "oversize", "missing",
+        ] {
+            let mut profile =
+                Profile::configured("provider='ollama'\nmodel='test'", |_| None).unwrap();
+            profile.url = format!("{base}/{fixture}/api/chat");
+            let app = crate::connect(&db, Services::production(profile))
+                .await
+                .unwrap();
+            assert_eq!(
+                model_ready(&app).await,
+                Some(matches!(fixture, "exact" | "default")),
+                "{fixture}"
+            );
+            app.store.pool.close().await;
+        }
+        task.abort();
     }
 }

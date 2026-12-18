@@ -17,12 +17,16 @@ fn api() -> Command {
 
 #[test]
 fn rejects_bad_configuration_without_printing_values() {
-    for mode in 0..3 {
+    for mode in 0..4 {
         let mut cmd = api();
         match mode {
             0 => {}
             1 => {
                 cmd.env("DATABASE_URL", "secret-canary");
+            }
+            2 => {
+                cmd.env("DATABASE_URL", "unused")
+                    .env("CWALLET_CONFIG", "missing-secret-canary.toml");
             }
             _ => {
                 cmd.env("DATABASE_URL", "unused")
@@ -45,6 +49,75 @@ fn rejects_bad_configuration_without_printing_values() {
 
 #[test]
 fn readiness_and_graceful_shutdown() {
+    let mut service = api();
+    service.env(
+        "WAILLET_OLLAMA_URL",
+        "http://host.docker.internal:11434/api/chat",
+    );
+    verify_lifecycle(service, "-TERM");
+}
+
+#[test]
+fn cloud_config_requires_key_and_ignores_local_model_override() {
+    let config = std::env::temp_dir().join(format!("waillet-{}.toml", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &config,
+        "provider='compatible'\nmodel='test'\nendpoint='https://127.0.0.1:1/v1/chat/completions'",
+    )
+    .unwrap();
+    let mut service = api();
+    service.env("CWALLET_CONFIG", &config).env(
+        "DATABASE_URL",
+        std::env::var("CWALLET_TEST_DATABASE_URL").unwrap(),
+    );
+    let missing = service.output().unwrap();
+    assert!(!missing.status.success());
+    assert_eq!(
+        String::from_utf8(missing.stderr).unwrap().trim(),
+        r#"{"level":"critical","event":"service_failed"}"#
+    );
+    service
+        .env("CWALLET_PROVIDER_KEY", "test-fixture")
+        .env("WAILLET_OLLAMA_URL", "invalid");
+    verify_lifecycle(service, "-INT");
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn panic_hook_suppresses_non_unicode_argument() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    // std::env::args panics on non-UTF-8 input after the panic hook has been installed.
+    let output = api()
+        .arg(OsStr::from_bytes(b"redaction-canary\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim(),
+        r#"{"level":"critical","event":"panic"}"#
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_command_probes_wildcards_on_matching_loopback() {
+    use axum::{http::StatusCode, routing::get, Router};
+    for (loopback, wildcard) in [("127.0.0.1:0", "0.0.0.0"), ("[::1]:0", "[::]")] {
+        let socket = tokio::net::TcpListener::bind(loopback).await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let router = Router::new().route("/ready", get(|| async { StatusCode::NO_CONTENT }));
+        let handle = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let status = api()
+            .env("WAILLET_BIND", format!("{wildcard}:{port}"))
+            .arg("--health")
+            .status()
+            .unwrap();
+        handle.abort();
+        assert!(status.success());
+    }
+}
+
+fn verify_lifecycle(mut service: Command, signal: &str) {
     let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap().to_string();
@@ -57,14 +130,10 @@ fn readiness_and_graceful_shutdown() {
             .success()
     };
     drop(socket);
-    let mut server = api()
+    let mut server = service
         .env("DATABASE_URL", url)
         .env("WAILLET_BIND", &address)
         .env("WAILLET_METRICS_BIND", "127.0.0.1:0")
-        .env(
-            "WAILLET_OLLAMA_URL",
-            "http://host.docker.internal:11434/api/chat",
-        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -79,7 +148,7 @@ fn readiness_and_graceful_shutdown() {
         std::thread::sleep(Duration::from_millis(40));
     }
     assert!(Command::new("kill")
-        .args(["-TERM", &server.id().to_string()])
+        .args([signal, &server.id().to_string()])
         .status()
         .unwrap()
         .success());

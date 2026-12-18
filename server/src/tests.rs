@@ -877,3 +877,296 @@ async fn fallback_errors_are_visible_without_call_details() {
     assert_eq!(v["last_error"]["kind"], "vybe");
     assert!(v["db_started_us"].as_u64().unwrap() > 0);
 }
+
+mod resilience {
+    use super::*;
+    use axum::extract::Path;
+
+    async fn fixture(router: Router) -> String {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        url
+    }
+
+    fn tool_result(data: Value) -> Json<Value> {
+        Json(json!({"id":1,"result":{"content":[{"text":data.to_string()}]}}))
+    }
+
+    #[tokio::test]
+    async fn ticker_resolution_checks_the_entire_page_and_pool_identity() {
+        let mut s = services().await;
+        assert!(s.search_pools(SOL).await.unwrap().contains("Pool A"));
+        assert!(s
+            .search_pools(&"A".repeat(45))
+            .await
+            .unwrap()
+            .contains("exact ticker"));
+        for query in [
+            "Pools FAKETICKERZ",
+            "Show me pools for S?",
+            "Which pools contain ol?",
+            "Coffer pools SOL2",
+        ] {
+            let (answer, plan, action) = s
+                .respond(&public(1), query, &Default::default(), None)
+                .await
+                .unwrap();
+            assert_eq!(answer, "No exact Coffer token match. No pools shown.");
+            assert!(plan.is_none() && action.is_none());
+        }
+
+        // Even a single exact row is ambiguous if there are unseen results.
+        async fn pool_page(Json(req): Json<Value>) -> Json<Value> {
+            let params = &req["params"];
+            let body = match params["name"].as_str().unwrap() {
+                "coffer_search_tokens" => {
+                    let total = if params["arguments"]["query"] == "SOL" {
+                        2
+                    } else {
+                        1
+                    };
+                    json!({"totalMatches":total,"tokens":[{"symbol":"SOL","mint":SOL}]})
+                }
+                "coffer_list_pools" => json!({"pools":[{"address":public(2).to_string()}]}),
+                "coffer_get_pool" => json!({
+                    "address":public(3).to_string(),"tokens":[{"mint":SOL}],"name":"Unrelated"
+                }),
+                _ => unreachable!(),
+            };
+            tool_result(body)
+        }
+        s.mcp_url = fixture(Router::new().route("/", post(pool_page))).await;
+        assert_eq!(
+            s.search_pools("SOL").await.unwrap(),
+            "Ambiguous token. Provide the full mint."
+        );
+        assert_eq!(
+            s.search_pools(SOL).await.unwrap(),
+            "No verified pools for this mint."
+        );
+    }
+
+    #[tokio::test]
+    async fn quotes_reject_tampered_output_slippage_amount_and_minimum() {
+        let mut s = services().await;
+        async fn coffer_quote(Json(req): Json<Value>) -> Json<Value> {
+            let amount = &req["params"]["arguments"]["amount"];
+            let mut quote = json!({
+                "tokenIn":{"mint":SOL,"amount":amount},"tokenOut":{"mint":USDC},
+                "slippageBps":50,"expectedOut":"100","minReceived":"99.5"
+            });
+            match amount.as_str().unwrap() {
+                "1" => quote["tokenOut"]["mint"] = json!(SOL),
+                "2" => quote["slippageBps"] = json!(100),
+                "3" => quote["tokenIn"]["amount"] = json!("0.01"),
+                "4" => quote["minReceived"] = json!("101"),
+                _ => unreachable!(),
+            }
+            tool_result(quote)
+        }
+        async fn jupiter_quote(Path(out): Path<String>) -> Json<Value> {
+            Json(json!({
+                "inputMint":SOL,"outputMint":out,"inAmount":"1000000000",
+                "outAmount":"100000000","otherAmountThreshold":"99500000"
+            }))
+        }
+        let base = fixture(
+            Router::new()
+                .route("/coffer", post(coffer_quote))
+                .route("/order/{out}", get(jupiter_quote)),
+        )
+        .await;
+        s.mcp_url = format!("{base}/coffer");
+        s.jupiter_url = format!("{base}/order/{USDC}");
+        for amount in 1..=4 {
+            let text = format!("Quote {amount} SOL to USDC");
+            let (answer, plan, action) = s
+                .respond(&public(1), &text, &Default::default(), None)
+                .await
+                .unwrap();
+            assert!(answer.contains("Coffer — unavailable"));
+            assert_eq!(answer.contains("Jupiter — 100 USDC"), amount == 1);
+            assert!(plan.is_none() && action.is_none());
+        }
+        s.jupiter_url = format!("{base}/order/{SOL}");
+        let answer = s
+            .respond(&public(1), "Quote 1 SOL to USDC", &Default::default(), None)
+            .await
+            .unwrap()
+            .0;
+        assert!(answer.contains("Jupiter — unavailable"));
+    }
+
+    #[tokio::test]
+    async fn token_account_metadata_and_rpc_identity_are_mandatory() {
+        let mut s = services().await;
+        async fn account_rpc(Path(case): Path<String>, Json(req): Json<Value>) -> Json<Value> {
+            let mut dest = account(public(2).to_string(), SPL, "0");
+            match case.as_str() {
+                "id" => return Json(json!({"id":42,"result":HASH})),
+                "error" => return Json(json!({"id":1,"result":HASH,"error":{"code":-32000}})),
+                "program" => dest["owner"] = json!(SOL),
+                "mint" => dest["data"]["parsed"]["info"]["mint"] = json!(SOL),
+                "frozen" => dest["data"]["parsed"]["info"]["state"] = json!("frozen"),
+                _ => unreachable!(),
+            }
+            if req["method"] == "getMultipleAccounts" {
+                let src = account(public(1).to_string(), SPL, "1000000");
+                Json(json!({"id":1,"result":{"value":[src,dest]}}))
+            } else {
+                rpc(Json(req)).await
+            }
+        }
+        let base = fixture(Router::new().route("/{case}", post(account_rpc))).await;
+        let transfer = chain::Transfer {
+            recipient: public(2),
+            mint: Some(USDC.parse().unwrap()),
+            amount: "1".into(),
+        };
+        for case in ["id", "error", "program", "mint", "frozen"] {
+            s.rpc_url = format!("{base}/{case}");
+            let result = s.transfer(&public(1), &transfer).await;
+            if matches!(case, "id" | "error") {
+                assert!(matches!(result, Err(Failure::Provider)));
+            } else {
+                assert!(matches!(result, Err(Failure::Invalid)));
+            }
+        }
+        let ata = spl_associated_token_account_client::address::get_associated_token_address(
+            &public(1),
+            &transfer.mint.unwrap(),
+        );
+        assert!(address(&ata.to_string()).is_err());
+    }
+
+    #[tokio::test]
+    async fn indivisible_balances_require_the_requested_owner() {
+        async fn token_rpc(Json(req): Json<Value>) -> Json<Value> {
+            if req["method"] != "getTokenAccountsByOwner" {
+                return rpc(Json(req)).await;
+            }
+            let program = req["params"][1]["programId"].as_str().unwrap();
+            let mut row = account(public(1).to_string(), program, "42");
+            row["data"]["parsed"]["info"]["tokenAmount"]["decimals"] = json!(0);
+            Json(json!({"id":1,"result":{"value":[{"account":row}]}}))
+        }
+        let mut s = services().await;
+        s.rpc_url = fixture(Router::new().route("/", post(token_rpc))).await;
+        let (answer, _, _) = s
+            .respond(&public(1), "balances", &Default::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(answer.lines().filter(|l| l.starts_with("42 ")).count(), 2);
+        assert!(matches!(
+            s.balances(&public(2)).await,
+            Err(Failure::Provider)
+        ));
+    }
+
+    #[tokio::test]
+    async fn incomplete_commands_do_not_create_actions_and_degraded_sources_are_omitted() {
+        let mut s = services().await;
+        let base = fixture(
+            Router::new()
+                .route(
+                    "/mcp",
+                    post(|| async { tool_result(json!({"network":"devnet","poolCount":99})) }),
+                )
+                .route(
+                    "/kamino-market/{market}/users/{wallet}/obligations",
+                    get(|Path((_, wallet)): Path<(String, String)>| async move {
+                        Json(json!([{"owner":wallet,"lendingMarket":SOL}]))
+                    }),
+                )
+                .route(
+                    "/model",
+                    post(|Json(req): Json<Value>| async move {
+                        let context: Value = serde_json::from_str(
+                            req["messages"].as_array().unwrap().last().unwrap()["content"]
+                                .as_str()
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        assert!(context["assets"].is_null() && context["coffer"].is_null());
+                        Json(json!({"done":true,"message":{"content":"No live data."}}))
+                    }),
+                ),
+        )
+        .await;
+        s.mcp_url = format!("{base}/mcp");
+        s.kamino_url = base.clone();
+        s.profile.url = format!("{base}/model");
+        let a = public(4);
+        assert!(matches!(
+            s.kamino(&a.to_string(), Some(USDC)).await,
+            Err(Failure::Provider)
+        ));
+        for text in [
+            "Jupiter fees",
+            "Positions explained",
+            "Kamino risks",
+            "Kamino positions for whom",
+            "Balance details",
+            "Balances explained",
+            "What is Coffer?",
+        ] {
+            let (answer, plan, action) = s
+                .respond(&a, text, &Default::default(), None)
+                .await
+                .unwrap();
+            assert_eq!(answer, "No live data.");
+            assert!(plan.is_none() && action.is_none());
+        }
+        assert_eq!(
+            s.respond(&a, "What is a pool fee?", &Default::default(), Some(EVM))
+                .await
+                .unwrap()
+                .0,
+            "No live data."
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_requests_do_not_consume_chat_capacity_or_write_history() {
+        let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+        let state = connect(&url, services().await).await.unwrap();
+        let r = routes(state.clone());
+        let bad_device = "00000000-0000-4000-0000-000000000001";
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                "/v1/challenge",
+                json!({"device":bad_device,"address":public(73).to_string()}),
+                ""
+            )
+            .await
+            .0,
+            400
+        );
+        let proof = proof(&r, 73, Uuid::new_v4()).await;
+        let (_, login) = call(&r, "POST", "/v1/login", proof, "").await;
+        let token = login["token"].as_str().unwrap();
+        let id = &login["session"];
+        for body in [
+            json!({"session":id,"message":"  "}),
+            json!({"session":id,"message":"🪙".repeat(513)}),
+            json!({"session":id,"message":"1,".repeat(31)}),
+            json!({"session":id,"message":"positions","chain":"avalanche","evm_address":format!("XX{}","1".repeat(40))}),
+            json!({"session":id,"message":"positions","chain":"avalanche","evm_address":format!("0x{}z","1".repeat(39))}),
+        ] {
+            assert_eq!(call(&r, "POST", "/v1/chat", body, token).await.0, 400);
+        }
+        let valid = json!({"session":id,"message":"Balance"});
+        assert_eq!(call(&r, "POST", "/v1/chat", valid, token).await.0, 200);
+        let history: sqlx::types::Json<auth::History> =
+            sqlx::query_scalar("SELECT history FROM chats WHERE session=$1")
+                .bind(id.as_str().unwrap().parse::<Uuid>().unwrap())
+                .fetch_one(&state.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].0, "Balance");
+    }
+}
