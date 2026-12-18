@@ -225,7 +225,7 @@ fn avax_result(body: &Value) -> Value {
 async fn services() -> Services {
     let router=Router::new().route("/avax",post(avax_fixture)).route("/rpc",post(rpc)).route("/mcp",post(mcp)).route("/model",post(inference))
       .route("/api/chat",post(inference)).route("/api/tags",get(||async{Json(json!({"models":[{"name":"local:latest"}]}))}))
-      .route("/order",get(||async{Json(json!({"inputMint":SOL,"outputMint":USDC,"inAmount":"100000000","outAmount":"5400000","otherAmountThreshold":"5373000"}))}))
+      .route("/order",get(||async{Json(json!({"inputMint":SOL,"outputMint":USDC,"inAmount":"100000000","outAmount":"5400000","otherAmountThreshold":"5373000","slippageBps":50}))}))
       .route("/kamino-market/{market}/users/{wallet}/obligations",get(|axum::extract::Path((market,wallet)):axum::extract::Path<(String,String)>|async move{
           if wallet==public(4).to_string(){return Json(json!([{}]))}
           Json(json!([{"state":{"owner":wallet,"lendingMarket":market,"depositedValueSf":(2u128<<60).to_string()}}]))
@@ -1222,7 +1222,7 @@ mod resilience {
         async fn jupiter_quote(Path(out): Path<String>) -> Json<Value> {
             Json(json!({
                 "inputMint":SOL,"outputMint":out,"inAmount":"1000000000",
-                "outAmount":"100000000","otherAmountThreshold":"99500000"
+                "outAmount":"100000000","otherAmountThreshold":"99500000","slippageBps":50
             }))
         }
         let base = fixture(

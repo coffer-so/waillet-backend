@@ -185,7 +185,7 @@ async fn avalanche_local_forms_follow_the_command_parser_without_creating_plans(
 #[tokio::test]
 async fn quote_card_discards_inconsistent_minimum_or_slippage_independently() {
     let mut s = services().await;
-    for (bps, min) in [(50, "5372999"), (100, "5373000")] {
+    for (bps, min) in [(50, "5372999"), (100, "5373000"), (0, "5400000")] {
         s.jupiter_url = resilience::fixture(Router::new().route(
             "/",
             get(move || async move {

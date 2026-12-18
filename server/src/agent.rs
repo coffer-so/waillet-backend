@@ -225,17 +225,26 @@ impl Services {
 
     async fn jupiter(&self, q: &Quote<'_>) -> Result<(u64, u64)> {
         let raw = units(q.amount, q.in_dec)?;
+        // Match the wallet's verified direct Raydium route. The order endpoint
+        // can switch to RFQ and override the user's slippage to zero. This
+        // public quote identity is fixed, never the wallet's signer.
         let req = self.http.get(&self.jupiter_url).query(&[
             ("inputMint", q.from),
             ("outputMint", q.to),
             ("amount", &raw.to_string()),
             ("slippageBps", &QUOTE_BPS.to_string()),
+            ("mode", "fast"),
+            ("dexes", "Raydium"),
+            ("wrapAndUnwrapSol", "false"),
+            ("dynamicSwap", "false"),
+            ("taker", "GkwFnmMDvn3HGMpJpWBg8tgJxr3NxNvg3AXxvXVPbRGJ"),
         ]);
         let v = parse(&read(req, 65_536).await?)?;
         if v["inputMint"] != q.from
             || v["outputMint"] != q.to
             || positive(&v["inAmount"])? != raw
-            || v.get("slippageBps").is_some_and(|bps| *bps != QUOTE_BPS)
+            || v["slippageBps"] != QUOTE_BPS
+            || v.get("swapMode").is_some_and(|mode| *mode != "ExactIn")
         {
             return Err(Failure::Provider);
         }

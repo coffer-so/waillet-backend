@@ -6,6 +6,7 @@ pub(crate) mod send;
 mod swap;
 
 mod context;
+mod positions;
 
 use crate::{
     upstream::{parse, read},
@@ -134,14 +135,44 @@ impl Services {
                 decimal(number(raw)?, 6)
             )
         } else {
-            let (account, nfts) =
-                tokio::try_join!(call(5, AAVE, ACCOUNT_DATA), call(6, POSITIONS, BALANCE_OF))?;
-            let [count] = words(&nfts)?;
-            format!(
-                "{}\nUniswap V3 · Position NFTs held: {}. Active liquidity unknown.",
-                lending(&account)?,
-                number(count)?
-            )
+            // One batch keeps chain, block, summary and three detail reads within six requests.
+            let data = |selector| format!("{selector}{owner:0>64}");
+            let rows = self
+                .avax_batch(
+                    &block,
+                    &[
+                        (5, AAVE, data(ACCOUNT_DATA)),
+                        (6, POSITIONS, data(BALANCE_OF)),
+                    ],
+                    4096,
+                )
+                .await?;
+            let [account, nfts] =
+                [&rows[0], &rows[1]].map(|r| r.as_deref().ok_or(Failure::Provider));
+            let [count] = words(nfts?)?;
+            let held = number(count)?;
+            let mut report = lending(account?)?;
+            let details = self.avax_details(owner, &block, Some(held)).await;
+            if let Some(line) = details.reserves.as_ref().and_then(positions::reserve_lines) {
+                report += &format!("\n{line}");
+            }
+            match details.positions {
+                Some(items) => {
+                    report += &format!("\nUniswap V3 · Position NFTs held: {held}");
+                    if (items.len() as u128) < held {
+                        report += &format!(" · showing first {}", items.len());
+                    }
+                    for p in &items {
+                        report += &format!("\n{}", p.line());
+                    }
+                }
+                None => {
+                    report += &format!(
+                        "\nUniswap V3 · Position NFTs held: {held}. Active liquidity unknown."
+                    )
+                }
+            }
+            report
         };
         Ok(format!("Avalanche C-Chain · block {height}\n{details}"))
     }
@@ -177,6 +208,12 @@ mod tests {
     }
 
     fn fixed_reads(req: Value) -> Value {
+        if let Some(rows) = req.as_array() {
+            if rows[0]["id"].as_u64().unwrap() >= 10 {
+                return positions::tests::detail_reply(&req, OWNER, "0x2a");
+            }
+            return Value::Array(rows.iter().rev().cloned().map(fixed_reads).collect());
+        }
         let id = req["id"].as_u64().unwrap();
         let call = |to: &str, selector: &str| {
             let data = format!("0x{selector}000000000000000000000000{}", &OWNER[2..]);
@@ -234,8 +271,69 @@ mod tests {
             "Avalanche C-Chain · block 42\n\
              Aave V3 · Collateral $10 · Debt $4 · Available to borrow $3.5\n\
              LTV limit 75% · Liquidation threshold 80% · Health factor 2\n\
-             Uniswap V3 · Position NFTs held: 3. Active liquidity unknown."
+             Aave V3 reserves · USDC supplied 1.5 borrowed 0 · WAVAX supplied 0 borrowed 0.1\n\
+             Uniswap V3 · Position NFTs held: 3\n\
+             #100 WAVAX/USDC 0.05% · ticks -10 to 10 · in range (tick 0) · liquidity 99\n\
+             #101 WAVAX/USDC 0.05% · ticks 20 to 30 · out of range (tick 0) · liquidity 5\n\
+             #102 WAVAX/USDC 0.3% · ticks -60 to 60 · closed · liquidity 0"
         );
+    }
+
+    #[tokio::test]
+    async fn position_reads_are_capped_at_eight() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let width = seen.clone();
+        let s = fixture(move |req| match req.as_array() {
+            Some(rows) if rows[0]["id"] == 10 => {
+                width.store(rows.len(), Ordering::Relaxed);
+                assert_eq!(rows.last().unwrap()["id"], 27);
+                json!([])
+            }
+            Some(rows) if rows[0]["id"] == 5 => json!([
+                result(6, format!("0x{:064x}", 20)),
+                fixed_reads(rows[0].clone())
+            ]),
+            _ => fixed_reads(req),
+        })
+        .await;
+        let text = bounded(s.snapshot(OWNER, false)).await.unwrap();
+        assert_eq!(seen.load(Ordering::Relaxed), 4 + 8);
+        assert!(text.ends_with("Position NFTs held: 20. Active liquidity unknown."));
+    }
+
+    #[tokio::test]
+    async fn detail_failures_fall_back_to_the_summary_without_fabricated_values() {
+        // Reverted index reads: reserves stay readable, positions become unknown.
+        let s = fixture(|req| {
+            let rows = req.as_array();
+            match rows.map(|r| r[0]["id"].as_u64().unwrap()) {
+                Some(10) => Value::Array(
+                    rows.unwrap()
+                        .iter()
+                        .map(|r| match r["id"].as_u64().unwrap() {
+                            id @ 20.. => json!({"jsonrpc":"2.0","id":id,"error":{"message":"x"}}),
+                            id => result(id, format!("0x{:064x}", 0)),
+                        })
+                        .collect(),
+                ),
+                _ => fixed_reads(req),
+            }
+        })
+        .await;
+        let text = bounded(s.snapshot(OWNER, false)).await.unwrap();
+        assert!(text.ends_with(
+            "USDC supplied 0 borrowed 0 · WAVAX supplied 0 borrowed 0\n\
+             Uniswap V3 · Position NFTs held: 3. Active liquidity unknown."
+        ));
+        // Malformed detail batch: both detail sources unknown, summary unchanged.
+        let s = fixture(|req| match req.as_array() {
+            Some(rows) if rows[0]["id"] == 10 => json!([]),
+            _ => fixed_reads(req),
+        })
+        .await;
+        let text = bounded(s.snapshot(OWNER, false)).await.unwrap();
+        assert!(!text.contains("reserves"));
+        assert!(text.ends_with("Position NFTs held: 3. Active liquidity unknown."));
     }
 
     #[tokio::test]

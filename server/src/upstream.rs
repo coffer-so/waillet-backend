@@ -86,7 +86,7 @@ impl Services {
             meteora_url: "https://dlmm.datapi.meteora.ag/pools".into(),
             prices_url: "https://coins.llama.fi/prices/current".into(),
             index_url: "https://data-api.avax.network/v1/chains/43114/addresses".into(),
-            jupiter_url: "https://api.jup.ag/swap/v2/order".into(),
+            jupiter_url: "https://api.jup.ag/swap/v2/build".into(),
             profile,
             kamino_url: "https://api.kamino.finance".into(),
             vybe_url: "https://api.vybenetwork.xyz/v4/wallets".into(),

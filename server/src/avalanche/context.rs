@@ -3,7 +3,7 @@ use super::{
     decimal, number, quantity, words, Failure, Result, Services, AAVE, ACCOUNT_DATA, BALANCE_OF,
     POSITIONS, USDC,
 };
-use crate::upstream::{parse, read};
+use crate::upstream::{pair_result, parse, read};
 use serde_json::{json, Value};
 
 const WAVAX: &str = "0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7";
@@ -74,10 +74,18 @@ impl Services {
                     && s.bytes().any(|b| b != b'0')
             })
             .ok_or(Failure::Invalid)?;
-        if quantity(&self.avax_read(1, "eth_chainId", json!([])).await?)? != 43114 {
+        // Chain and height share one request so the refresh budget (5) covers detail reads.
+        // Neither carries wallet data; the chain is checked before any wallet query.
+        let head = [
+            json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}),
+            json!({"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}),
+        ];
+        let head = parse(&read(self.http.post(&self.avax_url).json(&head), 1024).await?)?;
+        let text = |id| pair_result(&head, id)?.as_str().ok_or(Failure::Provider);
+        if quantity(text(1)?)? != 43114 {
             return Err(Failure::Provider);
         }
-        let block = self.avax_read(2, "eth_blockNumber", json!([])).await?;
+        let block = text(2)?.to_owned();
         let height = u64::try_from(quantity(&block)?).map_err(|_| Failure::Provider)?;
         let call = |id: u8, to: &str, selector: &str| {
             let data = format!("0x{selector}{owner:0>64}");
@@ -91,14 +99,29 @@ impl Services {
             call(7, POSITIONS, BALANCE_OF),
         ];
         let request = self.http.post(&self.avax_url).json(&batch);
-        decode(height, &parse(&read(request, 4096).await?)?)
+        let mut data = decode(height, &parse(&read(request, 4096).await?)?)?;
+        let held = data["uniswapNfts"]
+            .as_str()
+            .and_then(|n| n.parse::<u128>().ok());
+        let details = self.avax_details(owner, &block, held).await;
+        // Extra keys stay in model context only. The wallet-ui v1 positions block forwards
+        // exactly `aave` and `uniswapNfts`, whose shapes are unchanged.
+        data["aaveReserves"] = details.reserves.unwrap_or(Value::Null);
+        data["uniswapPositions"] = match (held, details.positions) {
+            (Some(held), Some(items)) => json!({
+                "held":held.to_string(),"shown":items.len(),
+                "items":items.iter().map(|p| p.json()).collect::<Vec<_>>(),
+            }),
+            _ => Value::Null,
+        };
+        Ok(data)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::Profile, upstream::bounded};
+    use crate::model::Profile;
     use axum::{routing::post, Json, Router};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -138,14 +161,11 @@ mod tests {
         let app = Router::new().route("/",post(move |Json(req):Json<Value>| async move {
             let response = match count.fetch_add(1,Ordering::Relaxed) {
                 0 => {
-                    assert_eq!(req,json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}));
-                    result(1,chain)
+                    assert_eq!(req,json!([{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},
+                        {"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]));
+                    json!([result(2,"0x42"),result(1,chain)])
                 }
                 1 => {
-                    assert_eq!(req,json!({"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}));
-                    result(2,"0x42")
-                }
-                2 => {
                     assert_eq!(req.as_array().unwrap().len(),5);
                     assert_eq!(req[0],json!({"jsonrpc":"2.0","id":3,"method":"eth_getBalance","params":[OWNER,"0x42"]}));
                     for (i,(to,selector)) in [(USDC,"70a08231"),(WAVAX,"70a08231"),(AAVE,"bf92857c"),(POSITIONS,"70a08231")].iter().enumerate() {
@@ -154,7 +174,8 @@ mod tests {
                     }
                     batch()
                 }
-                _ => panic!("unexpected fourth request"),
+                2..=4 => super::super::positions::tests::detail_reply(&req, OWNER, "0x42"),
+                _ => panic!("unexpected sixth request"),
             };
             Json(response)
         }));
@@ -167,16 +188,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn three_requests_one_block_and_unordered_results() {
+    async fn five_requests_one_block_and_unordered_results() {
         let (s, requests) = fixture("0xa86a").await;
-        let data = bounded(s.avax_context(OWNER)).await.unwrap();
-        assert_eq!(requests.load(Ordering::Relaxed), 3);
+        // The wallet refresh budget is five requests; details must fit inside it.
+        let data = crate::upstream::refresh(s.avax_context(OWNER))
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), 5);
+        let position = |id: u8,
+                        t0: &str,
+                        t1: &str,
+                        fee: u32,
+                        lo: i32,
+                        hi: i32,
+                        liq: &str,
+                        tick: Option<i32>,
+                        status: &str| {
+            json!({
+            "tokenId":id.to_string(),"token0":t0,"symbol0":"WAVAX","token1":t1,"symbol1":"USDC",
+            "feePips":fee,"tickLower":lo,"tickUpper":hi,"currentTick":tick,"liquidity":liq,
+            "tokensOwed0":"5","tokensOwed1":"7","status":status})
+        };
+        let (w, u) = (WAVAX.to_ascii_lowercase(), USDC.to_ascii_lowercase());
         assert_eq!(
             data,
             json!({
                 "block":66,"avax":"1000000000000000001","usdc":"1230000","wavax":"0",
                 "aave":{"collateralUsd8":"1000000000","debtUsd8":"400000000","availableUsd8":"350000000","healthFactor":"2"},
-                "uniswapNfts":"3"
+                "uniswapNfts":"3",
+                "aaveReserves":{"USDC":{"decimals":6,"supplied":"1500000","borrowed":"0"},
+                    "WAVAX":{"decimals":18,"supplied":"0","borrowed":"100000000000000000"}},
+                "uniswapPositions":{"held":"3","shown":3,"items":[
+                    position(100,&w,&u,500,-10,10,"99",Some(0),"in-range"),
+                    position(101,&w,&u,500,20,30,"5",Some(0),"out-of-range"),
+                    position(102,&w,&u,3000,-60,60,"0",None,"closed"),
+                ]}
             })
         );
     }
