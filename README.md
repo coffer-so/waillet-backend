@@ -8,6 +8,8 @@ Production at **`https://waillet-be.coffer.so`** uses Venice with `deepseek-v4-1
 
 **[Wallet UI v1 integration](docs/WALLET_UI.md)** · [Schema](docs/wallet-ui.schema.json) · [Examples](docs/examples/) · [Refresh the shared reference](tools/knowledge/README.md)
 
+The [security and enrollment guide](docs/SECURITY_REMEDIATION.md) covers signed clients, separate token budgets and deployment checks. See also the [dependency review](docs/DEPENDENCY_SECURITY.md).
+
 ## Ask the public Coffer FAQ
 
 Send one question without a wallet, JWT or API key. Each request is independent.
@@ -18,7 +20,7 @@ curl -i https://waillet-be.coffer.so/v1/coffer/faq \
   --data '{"question":"What does a Coffer LP token represent?"}'
 ```
 
-A successful response contains only `answer`. Send up to 600 Unicode characters. Allow 5 seconds between accepted requests per IP, up to 60 per IP in a rolling hour and 50 overall in a rolling minute. On 429 read `Retry-After` in seconds. Invalid requests can consume a slot. The FAQ uses public Coffer data, supports comparisons with Meteora and cannot access a wallet or prepare a transaction. See the [browser example, quotas and privacy rules](SPEC.md#public-coffer-faq).
+A successful response contains only `answer`. Send up to 600 Unicode characters. Allow 5 seconds between accepted requests per IP, up to 60 per IP in a rolling hour and 50 overall in a rolling minute. On 429 read `Retry-After` in seconds. Invalid questions, malformed requests and rejected encodings spend no FAQ quota. Admitted calls still count on upstream errors or disconnects. The FAQ uses public Coffer data, supports comparisons with Meteora and cannot access a wallet or prepare a transaction. See the [browser example, quotas and privacy rules](SPEC.md#public-coffer-faq).
 
 ## Try the production chat
 
@@ -195,7 +197,7 @@ Nonce: <nonce>
 
 Every admitted turn refreshes the active account’s [balances and protocol positions](SPEC.md#context-and-knowledge). The server offers up to three editable examples based on available balances after a native fee reserve. Confirmed zero balances with no reported positions or debt can yield labeled demo examples. A click only fills the input. Send a command explicitly to request a quote or plan. No suggestion signs or broadcasts anything.
 
-Errors include 400 invalid input, 401 authentication required, 409 replaced chat or stale revision, 413 oversized request, 429 quota, 502 invalid upstream, 503 storage unavailable and 504 timeout. With `WAILLET_DEMO_LIMITS=1` the wallet allows one turn every 10 seconds, with additional per-process caps of 18 per minute and 300 per day per matching address or network. The global limits, token budget and FAQ limits stay fixed. By default PostgreSQL enforces 2 admitted turns per verified Solana address over any 60 seconds across JWTs, devices, chains, resets and restarts. One mnemonic can yield multiple addresses. Each authenticated turn has a 25-second deadline, up to 5 wallet refresh requests and up to 6 operation requests, including at most 1 model request of at most 16,384 bytes and a requested output limit of 500 hosted or 360 local tokens. Each process allows 2 concurrent chats and at most 20 per minute and 1,000 per day overall. The default local caps are 5 per minute and 30 per day for the same address or peer network. Reads and authentication share a separate budget. The extra in-memory limits reset on process restart. The token budget persists in PostgreSQL. An edge proxy and shared quotas are required before horizontal scaling. Untrusted forwarding headers are ignored. Avoid request-body and bearer-token logging.
+Errors include 400 invalid input, 401 authentication required, 409 replaced chat or stale revision, 413 oversized request, 429 quota, 502 invalid upstream, 503 storage unavailable and 504 timeout. With `WAILLET_DEMO_LIMITS=1` the wallet allows one turn every 10 seconds, with additional per-process caps of 18 per minute and 300 per day per matching address or network. The global limits, token budget and FAQ limits stay fixed. By default PostgreSQL enforces 2 admitted turns per verified Solana address over any 60 seconds across JWTs, devices, chains, resets and restarts. One mnemonic can yield multiple addresses. Each authenticated turn has a 25-second deadline, up to 5 wallet refresh requests and up to 6 operation requests, including at most 1 model request of at most 16,384 bytes and a requested output limit of 500 hosted or 360 local tokens. Each process allows 2 concurrent chats and at most 20 per minute and 1,000 per day overall. The default local caps are 5 per minute and 30 per day for the same address or peer network. Challenge, login, invalid credentials and authenticated reads have separate limits. Guest turns use at most one slot, 15 per minute and 750 per day within the aggregate cap. The extra in-memory limits reset on process restart. The token budget persists in PostgreSQL. An edge proxy and shared quotas are required before horizontal scaling. Untrusted forwarding headers are ignored. Avoid request-body and bearer-token logging.
 
 ## Actions and limitations
 

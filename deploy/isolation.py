@@ -1,4 +1,4 @@
-"""Post-start checks on the two production containers. Never execute in the images."""
+"""Post-start checks on the production containers. Never execute in the images."""
 
 import json
 import os
@@ -8,7 +8,13 @@ import subprocess
 
 
 PROC = Path("/proc")
-NAMES = ("waillet-api-1", "waillet-telegram-1")
+# Docker HostConfig uses billionths of a CPU, bytes and a process count.
+LIMITS = {
+    "waillet-api-1": (1_000_000_000, 240 * 1024**2, 96),
+    "waillet-telegram-1": (250_000_000, 90 * 1024**2, 64),
+    "waillet-db-1": (500_000_000, 260 * 1024**2, 128),
+}
+NAMES = tuple(LIMITS)
 MONITOR = {"/run/waillet-monitor": "rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=10001,gid=10001"}
 API_BINDS = ["waillet_socket:/var/run/postgresql:ro", "/opt/waillet/server/agent.toml:/app/agent.toml:ro"]
 API_PORT = {"8787/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8787"}]}
@@ -63,12 +69,22 @@ def _mounts(container, telegram, directory):
     _require(not expected)
 
 
+def _limits(host, name):
+    _require((host["NanoCpus"], host["Memory"], host["PidsLimit"]) == LIMITS[name])
+    nofile, = [limit for limit in host["Ulimits"] if limit["Name"] == "nofile"]
+    _require(nofile["Soft"] == nofile["Hard"] == 4096)
+
+
 def _container(container, name, directory):
     _require(container["Name"] == "/" + name and re.fullmatch("[0-9a-f]{64}", container["Id"]))
     _require(container["Running"] is True and container["Health"] == "healthy" and container["StartedAt"])
-    _require(container["User"] == "10001:10001")
-    telegram = name == NAMES[1]
     host = container["HostConfig"]
+    _limits(host, name)
+    if name == "waillet-db-1":
+        _require(host["NetworkMode"] == "none")
+        return
+    _require(container["User"] == "10001:10001")
+    telegram = name == "waillet-telegram-1"
     _require(host["Privileged"] is False and host["ReadonlyRootfs"] is True)
     _require(host["CapDrop"] == ["ALL"] and host["SecurityOpt"] == ["no-new-privileges:true"])
     for key in ("CapAdd", "GroupAdd", "Devices", "DeviceRequests", "DeviceCgroupRules", "VolumesFrom"):
@@ -114,7 +130,7 @@ def assert_runtime():
     """Reject missing, changed or unsafe runtime evidence without logging inspect data."""
     try:
         containers = _inspect()
-        api, telegram = containers
+        api, telegram, _ = containers
         directory = str(Path(api["HostConfig"]["Mounts"][0]["Source"]).parent)
         _require(re.fullmatch(r"/var/lib/waillet/mount-[a-z0-9_]+", directory))
         for container, name in zip(containers, NAMES):
@@ -127,8 +143,10 @@ def assert_runtime():
         _process(int(child), "telegram")
         _require(children.read_text().split() == [child])
         # Docker can reorder the resolved mounts across inspections.
-        for before, after in zip(containers, _inspect(), strict=True):
+        for name, before, after in zip(NAMES, containers, _inspect(), strict=True):
             for key in ("Id", "Name", "Pid", "StartedAt", "Running", "Health"):
                 _require(before[key] == after[key])
+            # CPU, memory and PID limits can be changed without replacing the container.
+            _limits(after["HostConfig"], name)
     except Exception:
         raise ValueError("Runtime isolation check failed") from None

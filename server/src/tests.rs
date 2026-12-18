@@ -577,6 +577,81 @@ async fn proxy_routes_reject_missing_identity_and_isolate_visitors_before_wallet
 }
 
 #[tokio::test]
+async fn auth_limits_isolate_malformed_requests_challenges_logins_and_signed_reads() {
+    let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+    let state = connect(&url, services().await).await.unwrap();
+    let r = routes(state.clone());
+    let ip = "127.0.0.1".parse().unwrap();
+    let device = Uuid::new_v4();
+    let id = json!({"address":public(220).to_string(),"device":device});
+    let mut invalid = id.clone();
+    invalid["device"] = json!(Uuid::nil());
+    let mut malformed = id.clone();
+    malformed["nonce"] = json!(Uuid::new_v4().simple().to_string());
+    malformed["signature"] = json!("broken");
+
+    // Both syntactically malformed bodies and invalid fields share one rejection window.
+    for (path, body, status) in [
+        ("/v1/challenge", json!({}), 422),
+        ("/v1/login", json!({}), 422),
+        ("/v1/challenge", invalid, 400),
+        ("/v1/login", malformed, 401),
+        ("/v1/reset", Value::Null, 401),
+    ] {
+        for _ in 0..6 {
+            assert_eq!(call(&r, "POST", path, body.clone(), "bad").await.0, status);
+        }
+    }
+    assert_eq!(
+        call(&r, "GET", "/v1/wallet", Value::Null, "bad").await.0,
+        429
+    );
+
+    let signed = proof(&r, 220, device).await;
+    for _ in 1..12 {
+        assert_eq!(
+            call(&r, "POST", "/v1/challenge", id.clone(), "").await.0,
+            200
+        );
+    }
+    assert_eq!(call(&r, "POST", "/v1/challenge", id, "").await.0, 429);
+    let (status, data) = call(&r, "POST", "/v1/login", signed.clone(), "").await;
+    assert_eq!(status, 200);
+    let token = data["token"].as_str().unwrap();
+    for _ in 1..12 {
+        assert_eq!(
+            call(&r, "POST", "/v1/login", signed.clone(), "").await.0,
+            401
+        );
+    }
+    assert_eq!(call(&r, "POST", "/v1/login", signed, "").await.0, 429);
+    assert_eq!(
+        call(&r, "GET", "/v1/wallet", Value::Null, token).await.0,
+        200
+    );
+    assert_eq!(
+        call(&r, "POST", "/v1/reset", Value::Null, token).await.0,
+        200
+    );
+    for _ in 2..30 {
+        drop(state.memory.reserve(ip, None).unwrap());
+    }
+    assert!(state.memory.reserve(ip, None).is_err());
+}
+
+#[test]
+fn auth_work_slots_are_independent_of_authenticated_reads() {
+    let m = Memory::new();
+    let ip = "2001:db8::1".parse().unwrap();
+    let _challenges = [m.challenge(ip).unwrap(), m.challenge(ip).unwrap()];
+    assert!(m.challenge(ip).is_err());
+    let _logins = [m.login(ip).unwrap(), m.login(ip).unwrap()];
+    assert!(m.login(ip).is_err());
+    let _reads: Vec<_> = (0..8).map(|_| m.reserve(ip, None).unwrap()).collect();
+    assert!(m.reserve(ip, None).is_err());
+}
+
+#[tokio::test]
 async fn postgres_authentication_and_isolation() {
     let url = std::env::var("CWALLET_TEST_DATABASE_URL")
         .expect("Use ./check.sh for the temporary database");
@@ -805,24 +880,20 @@ async fn postgres_rejects_bad_nonce_and_expired_identity() {
     let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
     let state = connect(&url, services().await).await.unwrap();
     let address = public(1).to_string();
-    assert!(state
-        .store
-        .challenge(Identity {
-            address: address.clone(),
-            device: Uuid::nil()
-        })
-        .await
-        .is_err());
-    assert!(state
-        .store
-        .login(Proof {
-            address,
-            device: Uuid::new_v4(),
-            nonce: Uuid::new_v4().to_string(),
-            signature: String::new()
-        })
-        .await
-        .is_err());
+    assert!(Identity {
+        address: address.clone(),
+        device: Uuid::nil()
+    }
+    .validate()
+    .is_err());
+    assert!(Proof {
+        address,
+        device: Uuid::new_v4(),
+        nonce: Uuid::new_v4().to_string(),
+        signature: String::new()
+    }
+    .parse()
+    .is_err());
     let weak = Arc::downgrade(&state);
     state.store.pool.close().await;
     let worker = spawn_sweep(weak, Duration::from_millis(1));

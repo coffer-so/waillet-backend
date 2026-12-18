@@ -104,8 +104,17 @@ class Delivery(unittest.TestCase):
         self.assertIn("id-token: write", deploy)
         self.assertNotIn("actions/checkout", deploy)
         self.assertNotIn("secrets.", WORKFLOW)
-        for action in WORKFLOW.split("uses: ")[1:]:
-            self.assertRegex(action, r"^actions/[a-z-]+@[0-9a-f]{40} ")
+        local = "./.github/workflows/dependency-security.yml"
+        self.assertIn("uses: " + local + "\n", build)
+        self.assertIn("needs: [build, dependencies]", deploy)
+        deps = (Path(__file__).resolve().parents[1] / local).read_text()
+        self.assertNotIn("id-token", deps)
+        self.assertNotIn("secrets.", deps)
+        for workflow in (WORKFLOW, deps):
+            for action in workflow.split("uses: ")[1:]:
+                if workflow == WORKFLOW and action.startswith(local + "\n"):
+                    continue
+                self.assertRegex(action, r"^actions/[a-z-]+@[0-9a-f]{40} ")
 
 
 if __name__ == "__main__":

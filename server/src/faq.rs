@@ -61,14 +61,9 @@ fn allowed_preflight(headers: &HeaderMap) -> bool {
 }
 
 // Browser permissions are scoped to this route and never grant credentialed access.
-// Admission precedes body parsing and all external reads. A disconnect after
-// admission cannot restore the IP or global slot. OPTIONS never spends one.
-async fn gate(
-    State(s): State<App>,
-    Visitor(ip): Visitor,
-    request: Request,
-    next: Next,
-) -> Response {
+// Bound concurrent parsing and work. Only a valid question reaches durable
+// admission. After admission a disconnect cannot restore a slot.
+async fn gate(State(s): State<App>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     let preflight = request.method() == Method::OPTIONS;
     if !allowed_site(headers) || (preflight && !allowed_preflight(headers)) {
@@ -86,7 +81,6 @@ async fn gate(
                 .faq
                 .try_acquire()
                 .map_err(|_| Failure::Unavailable)?;
-            s.store.admit_faq(ip).await?;
             if request.uri().query().is_some()
                 || request.headers().contains_key(header::CONTENT_ENCODING)
             {
@@ -125,6 +119,7 @@ async fn gate(
 
 async fn ask(
     State(s): State<App>,
+    Visitor(ip): Visitor,
     body: std::result::Result<Json<FaqQuestion>, JsonRejection>,
 ) -> Response {
     let Json(input) = match body {
@@ -139,14 +134,16 @@ async fn ask(
             return (code, Json(json!({"error":code.as_u16()}))).into_response();
         }
     };
-    answer(&s.services, &input.question).await.into_response()
+    answer(&s, ip, &input.question).await.into_response()
 }
 
-async fn answer(services: &Services, input: &str) -> Reply {
+async fn answer(s: &App, ip: std::net::IpAddr, input: &str) -> Reply {
     let question = input.trim();
     if question.is_empty() || input.chars().count() > 600 || guard::unsafe_text(input) {
         return Err(Failure::Invalid);
     }
+    s.store.admit_faq(ip).await?;
+    let services = &s.services;
     let (stats, tokens, metrics) = tokio::join!(
         public_read(services, "coffer_get_overview", json!({})),
         public_read(services, "coffer_search_tokens", json!({"limit":100})),

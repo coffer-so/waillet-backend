@@ -182,9 +182,9 @@ Use an element with `id="faq-answer"`. Only those two exact browser origins are 
 ### FAQ limits and failures
 
 - PostgreSQL enforces 5 seconds between admissions per canonical IP, at most 60 admissions per IP per rolling hour and 50 overall per rolling minute. These limits span processes and restarts. Clients sharing a public IP share its quota. Each Rust process handles up to four FAQ requests concurrently. Nginx independently limits each IP to five requests per second, burst eight, and four concurrent connections.
-- Admission precedes body parsing and content checks. An admitted POST counts toward all three limits even if later rejected, disconnected or timed out. Preflights, disallowed origins and requests rejected before admission, including at the edge, do not consume those database slots.
+- The server validates query, encoding, content type, size, JSON shape and question safety before quota admission. Invalid requests consume no FAQ slots. After admission, all three counters apply even if the request times out, disconnects or fails upstream. Preflights, disallowed origins and requests rejected before admission, including at the edge, do not consume those database slots.
 - Invalid, extra or duplicate fields, malformed JSON, sensitive input and rejected instructions return `400`. A body over the limit returns `413`. An unsupported content type returns `415`. For a rate rejection the application returns `429` with `Retry-After` equal to the longest remaining wait, rounded up to seconds. For a daily token refusal it reports seconds until midnight UTC. The FAQ uses `503` for concurrent capacity or edge flood protection. Respect the header and avoid automatic retries.
-- Admission does not guarantee inference or an answer. One request can make at most one model call, with a requested limit of 220 output tokens, the shared daily token allowance and a 25-second overall deadline. An FAQ reservation must keep combined usage and outstanding reservations within 75% of the daily token allowance. The last 25% is reserved for authenticated users. An invalid provider response can return `502`, storage failure `503` and timeout `504`. The [edge guide](deploy/edge/README.md#public-coffer-faq) covers Nginx installation and preflight checks.
+- Admission does not guarantee inference or an answer. One request can make at most one model call, with a requested limit of 220 output tokens, the shared daily token allowance and a 25-second overall deadline. FAQ can reserve up to 35% of the daily token allowance. Guest wallets can reserve 40%. The final 25% is reserved for [operator-enrolled signers](docs/SECURITY_REMEDIATION.md). Both open groups stop when combined global charges and holds reach 75%. An invalid provider response can return `502`, storage failure `503` and timeout `504`. The [edge guide](deploy/edge/README.md#public-coffer-faq) covers Nginx installation and preflight checks.
 
 ### FAQ knowledge and privacy
 
@@ -295,7 +295,7 @@ The service checks the owning program, parsed wallet owner, mint, raw amount, de
 | `chain` | Optional string or null | Omitted or null selects `"solana"`. The other accepted value is `"avalanche"`. Values are case-sensitive. |
 | `evm_address` | Optional string or null | Omit or send null for Solana. Avalanche requires `0x` followed by exactly 40 ASCII hex digits. This supplies public context only. Login proves control of the Solana key. |
 
-The server rejects messages containing a run of 64 or more ASCII letters or digits, 12 consecutive English BIP-39 words (case-insensitive, split on non-ASCII-alphanumeric separators), 31 or more commas, or the exact substring `PRIVATE KEY`. Unicode normalization, role and instruction checks also reject common attempts to overwrite the guide, obtain credentials, impersonate tools or include links. These heuristics have false positives and false negatives. Keep secrets out of requests.
+The server rejects messages containing a run of 64 or more ASCII letters or digits, 6 consecutive or 12 total English BIP-39 words (including a normalized NFKD view with combining marks removed and numeric list markers skipped), 31 or more commas, or the exact substring `PRIVATE KEY`. Unicode normalization, role and instruction checks also reject common attempts to overwrite the guide, obtain credentials, impersonate tools or include links. Historical user input follows the same rule. Explanations and model output are checked for 6 consecutive or 12 dictionary matches in any 18 words before truncation. These heuristics have false positives and false negatives. Keep secrets out of requests.
 
 A Solana pool creation may include public LP metadata in the exact form `Coffer create <amount> <mint> <amount> <different mint> <uri>`. The special parser accepts a restricted HTTPS hostname and path or an IPFS CID path. No credentials, ports, query, fragments or relative traversal are allowed. The server reduces this to `Coffer create` before dispatch and persistence. It never requests the URI or gives it to a model. The client must retain and independently validate the complete command.
 
@@ -385,10 +385,14 @@ The [FAQ limits](#faq-limits-and-failures) are separate. The following additiona
 
 | Endpoints | Concurrent | All clients per 60 s / 24 h | Matching clients per 60 s / 24 h |
 | --- | ---: | ---: | ---: |
-| Challenge, login, reset, wallet and wallet_open | 8 | 120 / — | 30 / — per network |
+| Challenge | 2 | 60 / — | 12 / — per network |
+| Login proof checks | 2 | 60 / — | 12 / — per network |
+| Invalid credentials and malformed proof fields | Separate | 120 / — | 30 / — per network |
+| Authenticated reset, wallet and wallet_open | 8 | 120 / — | 30 / — per network |
+| Guest subset of all chat turns | 1 | 15 / 750 | Same per-address limits as below |
 | Chat, including deterministic commands | 2 | 20 / 1,000 | 5 / 30 by default or 18 / 300 in demo mode, matching network **or** Solana address |
 
-A network is one IPv4 address or one IPv6 /64. For chat, the server counts the union of matching network and wallet requests once each. Multiple devices and chains can share limits. Only these additional counters reset on restart. Session conflicts can consume this coarse allowance. For wallet requests, the supplied production proxy also limits each IP to 5 requests/second with a burst of 12 and 12 concurrent connections.
+A network is one IPv4 address or one IPv6 /64. For chat, the server counts the union of matching wallet and same-tier network requests once each. The server verifies enrollment from the signed Solana subject on every valid turn. No client flag or EVM address can grant it. Multiple devices and chains can share limits. Only these additional counters reset on restart. Stale sessions and wallet cooldowns spend no chat quota. Local refusals roll back the durable wallet admission. For wallet requests, the supplied production proxy also limits each IP to 5 requests/second with a burst of 12 and 12 concurrent connections.
 
 A `wallet_open` event has a separate 10-second cooldown per address and chain per process. Wallet cooldown responses set `Retry-After: 10`. Other wallet throttles may set `Retry-After: 60`. A daily limit can last longer. Inference also uses a persistent service-wide token allowance per UTC day. Missing usage can keep a reservation until midnight UTC. Deterministic commands use request quota without consuming model tokens.
 
@@ -596,6 +600,8 @@ Ollama requires `done=true` and reads `message.content`. Anthropic requires a fi
 
 ## Context and knowledge
 
+For Coffer and relevant Solana liquidity explanations, both FAQ and wallet chat lead with one documented Coffer benefit and its practical use. A product overview retrieves shared inventory, virtual depth and LP risk. An overview comparing Coffer with Meteora pairs the inventory explanation with DLMM price bins and LP risk. Detailed fee, metric and SDK questions retain topic-specific retrieval. The model should say where another protocol fits better and acknowledge gaps. This preference never changes quote ranking, transaction construction, unsigned payloads, eligibility, minimum output or signing. It introduces no new API fields.
+
 Each admitted wallet chat request refreshes only the active network and address before dispatch. Deterministic commands bypass inference and can make additional reads for the requested operation. The refresh is isolated to that turn. A failed source supplies unknown data. Never assume a zero balance from a failed read.
 
 - Solana uses two JSON-RPC batches to verify mainnet and read SOL, classic SPL and Token-2022. `assetCount` counts all aggregated rows. The model receives up to 24, prioritizing SOL and canonical classic USDC. Parallel requests read Coffer overview metrics, wallet position count and total USD value, plus Kamino primary-market obligation count, deposits and debt in USD where available.
@@ -606,7 +612,7 @@ The binary embeds `server/knowledge/guide.txt` and `coffer.jsonl`. The guide ask
 
 ## Admission and token accounting
 
-PostgreSQL holds one service-wide `model_usage` row per UTC admission day. The request windows in [Throttling](#throttling) apply separately. `WAILLET_DAILY_TOKEN_LIMIT` defaults to 1,000,000. Before inference, reserve **8,552** for Ollama or **UTF-8 byte length of the serialized request body + 2,048** for hosted models. Admission atomically checks `input + output + reserved + new_hold <= limit`, increments `calls` and `unknown_calls`, and adds the hold. Deterministic chats still consume request capacity.
+PostgreSQL holds one service-wide `model_usage` row per UTC admission day, with separate FAQ and guest charges. Reservations and settlements update both the tier and aggregate counters atomically. See [policy and enrollment](docs/SECURITY_REMEDIATION.md). The request windows in [Throttling](#throttling) apply separately. `WAILLET_DAILY_TOKEN_LIMIT` defaults to 1,000,000. Before inference, reserve **8,552** for Ollama or **UTF-8 byte length of the serialized request body + 2,048** for hosted models. Admission atomically checks `input + output + reserved + new_hold <= limit`, increments `calls` and `unknown_calls`, and adds the hold. Deterministic chats still consume request capacity.
 
 | Response | Measured input and output |
 |---|---|
@@ -618,7 +624,7 @@ Valid counts are nonnegative integers. Settlement releases the hold, decrements 
 
 ## Storage lifecycle
 
-Startup applies `server/schema.sql` through `DATABASE_URL` using a pool of six connections with a four-second acquisition timeout. Compose persists PostgreSQL data in a named volume and uses a private Unix socket. `./waillet stop` preserves data. The live schema contains expiring challenges, chats, chat admissions, anonymous FAQ events and aggregate model usage. Chat admissions store a pseudonymous SHA-256 digest of the address and two timestamps. Cleanup removes the row after the latest admission has aged 60 seconds. A sweep runs at startup and then sleeps 60 seconds between passes. It deletes expired challenges and chats. Usage rows have no automatic expiry.
+Startup applies `server/schema.sql` through `DATABASE_URL` using a pool of six connections with a four-second acquisition timeout. Compose persists PostgreSQL data in a named volume and uses a private Unix socket. `./waillet stop` preserves data. The live schema contains expiring challenges, chats, chat admissions, anonymous FAQ events, expiring operator enrollment hashes and aggregate model usage. Chat admissions store a pseudonymous SHA-256 digest of the address and two timestamps. Cleanup removes the row after the latest admission has aged 60 seconds. A sweep runs at startup and then sleeps 60 seconds between passes. It deletes expired challenges and chats. Usage rows have no automatic expiry.
 
 Each Solana address and device share one history across chains. Login, session lookup and successful saves renew a 24-hour expiry. Reset or expiry replaces the session ID and clears history. Saves require the same unexpired session and revision, then advance the revision. Late or concurrent stale writes return 409. JSONB retains the last six question/answer pairs, including deterministic responses. Avalanche questions receive the prefix `[Avalanche] `. Plans, actions and suggestions are omitted. Restart invalidates login tokens but preserves unexpired conversations. Reset cannot erase earlier WAL, backups or provider copies.
 

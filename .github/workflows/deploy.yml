@@ -9,6 +9,11 @@ on:
 permissions: {}
 
 jobs:
+  dependencies:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/dependency-security.yml
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -67,7 +72,7 @@ jobs:
           compression-level: 0
 
   deploy:
-    needs: build
+    needs: [build, dependencies]
     if: >-
       github.repository == 'coffer-so/waillet-backend' &&
       github.ref == 'refs/heads/main' &&

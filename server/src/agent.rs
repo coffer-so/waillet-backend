@@ -1,17 +1,45 @@
 use crate::auth::History;
 use crate::{
     chain::{address, units, Transfer},
+    guard::Origin,
     upstream::{parse, read},
     Failure, Result, Services,
 };
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 const SOL: &str = "So11111111111111111111111111111111111111112";
 pub(crate) const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
 pub(super) fn sensitive(input: &str) -> bool {
+    sensitive_from(input, Origin::User)
+}
+
+pub(super) fn sensitive_from(input: &str, origin: Origin) -> bool {
+    // Keep the original key/byte-list checks. Decompose a comparison copy so
+    // compatibility letters and both forms of accented letters match equally.
+    if sensitive_tokens(input, origin) {
+        return true;
+    }
+    if input.is_ascii() {
+        return false;
+    }
+    let normalized: String = input
+        .nfkd()
+        .flat_map(char::to_lowercase)
+        .filter(|&c| !is_combining_mark(c))
+        .collect();
+    sensitive_tokens(&normalized, origin)
+}
+
+fn sensitive_tokens(input: &str, origin: Origin) -> bool {
     let mut consecutive = 0;
+    let mut total = 0;
+    // One bit per word. Long explanations often contain a dozen ordinary
+    // dictionary words scattered across sentences. User input has no window.
+    const LAST_18: u32 = (1 << 18) - 1;
+    let mut recent = 0u32;
     for word in input
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -19,16 +47,28 @@ pub(super) fn sensitive(input: &str) -> bool {
         if word.len() >= 64 {
             return true;
         }
+        // Numbered lists are common. Keep digits embedded in a ticker or
+        // address attached to its letters so substrings never count as words.
+        if word.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        recent = (recent << 1) & LAST_18;
         if bip39::Language::English
             .find_word(&word.to_ascii_lowercase())
             .is_some()
         {
             consecutive += 1;
-            if consecutive >= 12 {
+            total += 1;
+            recent |= 1;
+            let matches = match origin {
+                Origin::User => total,
+                Origin::Explanation => recent.count_ones(),
+            };
+            if consecutive >= 6 || matches >= 12 {
                 return true;
             }
         } else {
-            consecutive = 0
+            consecutive = 0;
         }
     }
     input.matches(',').count() >= 31 || input.contains("PRIVATE KEY")
@@ -275,15 +315,7 @@ impl Services {
         }
         let rich = context.as_object_mut().and_then(|o| o.remove("cards")) == Some(json!(true));
         let answer = self
-            .complete(
-                history,
-                context,
-                if rich {
-                    crate::cards::GUIDE
-                } else {
-                    include_str!("../knowledge/guide.txt")
-                },
-            )
+            .complete(history, context, &crate::model::wallet_guide(rich))
             .await?;
         Ok(crate::observations::with_metrics(
             text, &answer, &metrics, 1800,

@@ -355,3 +355,111 @@ async fn chrome_compatibility_is_confined_to_unversioned_avalanche_plans() {
         }
     }
 }
+
+#[tokio::test]
+async fn paid_capacity_follows_signed_owner_until_expiry_and_never_uses_client_fields() {
+    let state = connect(
+        &std::env::var("CWALLET_TEST_DATABASE_URL").unwrap(),
+        services().await,
+    )
+    .await
+    .unwrap();
+    let api = routes(state.clone());
+    let owner = public(188).to_string();
+    let mut keys = Vec::new();
+    for i in [188, 189] {
+        let login = call(
+            &api,
+            "POST",
+            "/v1/login",
+            proof(&api, i, Uuid::new_v4()).await,
+            "",
+        )
+        .await
+        .1;
+        keys.push(login);
+    }
+    let identity = |login: &Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", login["token"].as_str().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        (
+            state.store.claims(&headers).unwrap(),
+            Uuid::parse_str(login["session"].as_str().unwrap()).unwrap(),
+        )
+    };
+    let (alice, sid) = identity(&keys[0]);
+    let (bob, other) = identity(&keys[1]);
+    let db = &state.store.pool;
+    assert!(!state.store.load_turn(&alice, sid).await.unwrap().1);
+    sqlx::query("INSERT INTO inference_clients VALUES(sha256($1),now()+interval '1 minute')")
+        .bind(owner.as_bytes())
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(state.store.load_turn(&alice, sid).await.unwrap().1);
+    assert!(!state.store.load_turn(&bob, other).await.unwrap().1);
+    assert!(matches!(
+        state.store.load_turn(&bob, sid).await,
+        Err(Failure::Conflict)
+    ));
+    let forged = json!({"session":other,"message":"Balance","enrolled":true});
+    assert_eq!(
+        call(
+            &api,
+            "POST",
+            "/v1/chat",
+            forged,
+            keys[1]["token"].as_str().unwrap()
+        )
+        .await
+        .0,
+        422
+    );
+    for n in 0..15 {
+        drop(
+            state
+                .memory
+                .reserve_wallet(
+                    [192, 0, 2, n + 1].into(),
+                    &public(20 + n).to_string(),
+                    false,
+                )
+                .unwrap(),
+        );
+    }
+    for (i, want) in [(1, 429), (0, 200)] {
+        let login = &keys[i];
+        let req = json!({"session":login["session"],"message":"What is a network fee?"});
+        let (status, _) = call(
+            &api,
+            "POST",
+            "/v1/chat",
+            req,
+            login["token"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(status, want);
+    }
+    let charged: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_admissions WHERE wallet_hash=sha256($1))",
+    )
+    .bind(bob.sub.as_bytes())
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(
+        !charged,
+        "local capacity rejection must roll back durable admission"
+    );
+    sqlx::query("UPDATE inference_clients SET expires_at=now() WHERE wallet_hash=sha256($1)")
+        .bind(owner.as_bytes())
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(!state.store.load_turn(&alice, sid).await.unwrap().1);
+}

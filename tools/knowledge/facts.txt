@@ -101,7 +101,7 @@
 /user-flows/burn-and-earn Burn and Earn lets providers permanently lock qualifying liquidity while retaining rights to claim fees. Locked principal cannot be withdrawn like an ordinary LP position.
 # Orca
 /liquidity/overview Orca Whirlpools provide concentrated liquidity on Solana. A liquidity provider selects a price range for each position. Capital earns swap fees when trades pass through its active range.
-/liquidity/concepts/liquidity-ranges A narrow range concentrates liquidity near a target price. Outside the range, a position can hold only one asset and stops earning trading fees until the price returns.
+/liquidity/concepts/liquidity-ranges Narrow ranges concentrate liquidity around a target price. Out-of-range positions may become single-sided and stop earning trading fees until prices reenter the range.
 /liquidity/concepts/impermanent-loss A liquidity provider's token mix changes as traders move the price. Comparing the position with holding the original assets reveals divergence loss even when the position earned fees.
 /liquidity/manage/harvest Harvesting collects accrued trading fees and eligible incentive rewards without necessarily closing the position.
 /liquidity/manage/close Closing a position involves withdrawing remaining liquidity and collecting outstanding fees and rewards. A partial withdrawal can leave the position open.

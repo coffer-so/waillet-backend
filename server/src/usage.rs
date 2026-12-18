@@ -16,10 +16,18 @@ pub struct Usage {
     pub reserved: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Faq,
+    Guest,
+    Enrolled,
+}
+
 #[derive(Clone)]
 pub(crate) struct Meter {
     pool: PgPool,
     limit: i64,
+    tier: Tier,
 }
 
 // Consuming this handle allows settlement only once. Dropping it leaves the
@@ -28,6 +36,7 @@ pub(crate) struct Reservation {
     pool: PgPool,
     day: i32,
     maximum: i64,
+    tier: Tier,
 }
 
 impl Meter {
@@ -35,16 +44,30 @@ impl Meter {
         Self {
             pool,
             limit: i64::try_from(limit).unwrap_or(i64::MAX),
+            tier: Tier::Guest,
         }
     }
 
-    // Keep the last quarter of the shared daily budget for authenticated users.
-    // The lower ceiling is enforced by the same atomic PostgreSQL reservation.
     pub(crate) fn for_faq(&self) -> Self {
         Self {
-            pool: self.pool.clone(),
-            limit: self.limit - self.limit.div_euclid(4) - i64::from(self.limit % 4 != 0),
+            tier: Tier::Faq,
+            ..self.clone()
         }
+    }
+
+    pub(crate) fn for_wallet(&self, enrolled: bool) -> Self {
+        Self {
+            tier: if enrolled {
+                Tier::Enrolled
+            } else {
+                Tier::Guest
+            },
+            ..self.clone()
+        }
+    }
+
+    fn share(&self, percent: i64) -> i64 {
+        (i128::from(self.limit) * i128::from(percent) / 100) as i64
     }
 
     pub(crate) async fn snapshot(&self) -> Result<Usage> {
@@ -75,24 +98,45 @@ impl Meter {
 
     pub(crate) async fn reserve(&self, maximum: u64) -> Result<Reservation> {
         let maximum = i64::try_from(maximum).map_err(|_| Failure::Busy)?;
-        if maximum == 0 || maximum > self.limit {
+        let faq = self.tier == Tier::Faq;
+        let guest = self.tier == Tier::Guest;
+        // The global ceiling still applies after an upgrade with existing usage.
+        // On a fresh day, both open pools combined cannot spend the reserved 25%.
+        let ceiling = if faq || guest {
+            self.share(75)
+        } else {
+            self.limit
+        };
+        let faq_limit = self.share(35);
+        let guest_limit = self.share(40);
+        if maximum == 0
+            || maximum > ceiling
+            || (faq && maximum > faq_limit)
+            || (guest && maximum > guest_limit)
+        {
             return Err(Failure::Busy);
         }
-
-        // PostgreSQL serializes the check and update across all workers. Count
-        // a call as unknown until settlement so a crash cannot free its budget.
         let day = sqlx::query_scalar(
-            "INSERT INTO model_usage AS u (day, calls, unknown_calls, reserved_tokens)
-             VALUES ((CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date, 1, 1, $1)
+            "INSERT INTO model_usage AS u
+                (day, calls, unknown_calls, reserved_tokens, faq_charged, guest_charged)
+             VALUES ((CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date, 1, 1, $1, $2, $3)
              ON CONFLICT (day) DO UPDATE SET
                  calls = u.calls + 1, unknown_calls = u.unknown_calls + 1,
-                 reserved_tokens = u.reserved_tokens + EXCLUDED.reserved_tokens
+                 reserved_tokens = u.reserved_tokens + EXCLUDED.reserved_tokens,
+                 faq_charged = u.faq_charged + EXCLUDED.faq_charged,
+                 guest_charged = u.guest_charged + EXCLUDED.guest_charged
              WHERE u.input_tokens::numeric + u.output_tokens + u.reserved_tokens
-                     + EXCLUDED.reserved_tokens <= $2::bigint
+                     + EXCLUDED.reserved_tokens <= $4::bigint
+               AND (EXCLUDED.faq_charged = 0 OR u.faq_charged::numeric + EXCLUDED.faq_charged <= $5::bigint)
+               AND (EXCLUDED.guest_charged = 0 OR u.guest_charged::numeric + EXCLUDED.guest_charged <= $6::bigint)
              RETURNING day - DATE '1970-01-01'",
         )
         .bind(maximum)
-        .bind(self.limit)
+        .bind(if faq {maximum} else {0})
+        .bind(if guest {maximum} else {0})
+        .bind(ceiling)
+        .bind(faq_limit)
+        .bind(guest_limit)
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Failure::Busy)?;
@@ -100,6 +144,7 @@ impl Meter {
             pool: self.pool.clone(),
             day,
             maximum,
+            tier: self.tier,
         })
     }
 }
@@ -114,7 +159,9 @@ impl Reservation {
         let update = sqlx::query(
             "UPDATE model_usage SET
                  input_tokens = input_tokens + $1, output_tokens = output_tokens + $2,
-                 unknown_calls = unknown_calls - 1, reserved_tokens = reserved_tokens - $3
+                 unknown_calls = unknown_calls - 1, reserved_tokens = reserved_tokens - $3,
+                 faq_charged = faq_charged + CASE WHEN $5 THEN ($1 - $3) + $2 ELSE 0 END,
+                 guest_charged = guest_charged + CASE WHEN $6 THEN ($1 - $3) + $2 ELSE 0 END
              WHERE day = DATE '1970-01-01' + $4::integer
                  AND reserved_tokens >= $3 AND unknown_calls > 0",
         )
@@ -122,6 +169,8 @@ impl Reservation {
         .bind(output)
         .bind(self.maximum)
         .bind(self.day)
+        .bind(self.tier == Tier::Faq)
+        .bind(self.tier == Tier::Guest)
         .execute(&self.pool)
         .await?;
         if update.rows_affected() != 1 {
@@ -264,7 +313,7 @@ mod tests {
             .await
             .unwrap();
 
-        let meter = Meter::new(pool.clone(), 100);
+        let meter = Meter::new(pool.clone(), 100).for_wallet(true);
         assert!(matches!(meter.reserve(0).await, Err(Failure::Busy)));
         assert!(matches!(meter.reserve(101).await, Err(Failure::Busy)));
         assert!(matches!(meter.reserve(u64::MAX).await, Err(Failure::Busy)));
@@ -279,9 +328,10 @@ mod tests {
             meter.for_faq().reserve(76).await,
             Err(Failure::Busy)
         ));
-        assert_eq!(Meter::new(pool.clone(), 101).for_faq().limit, 75);
+        assert_eq!(Meter::new(pool.clone(), 101).for_faq().share(35), 35);
         let faq = meter.for_faq();
-        let (one, two) = tokio::join!(faq.reserve(60), faq.reserve(60));
+        assert!(matches!(faq.reserve(36).await, Err(Failure::Busy)));
+        let (one, two) = tokio::join!(faq.reserve(30), faq.reserve(30));
         let admitted = match (one, two) {
             (Ok(r), Err(Failure::Busy)) | (Err(Failure::Busy), Ok(r)) => r,
             _ => panic!("Only one concurrent request fits"),
@@ -291,7 +341,7 @@ mod tests {
             Usage {
                 calls: 1,
                 unknown: 1,
-                reserved: 60,
+                reserved: 30,
                 limit: 100,
                 ..Usage::default()
             }
@@ -324,7 +374,7 @@ mod tests {
             .await
             .unwrap();
 
-        let restarted = Meter::new(pool.clone(), 100);
+        let restarted = Meter::new(pool.clone(), 100).for_wallet(true);
         assert_eq!(
             restarted.snapshot().await.unwrap(),
             Usage {
@@ -379,7 +429,11 @@ mod tests {
         );
         assert!(matches!(meter.reserve(1).await, Err(Failure::Busy)));
 
-        let orphan = Meter::new(pool.clone(), 300).reserve(5).await.unwrap();
+        let orphan = Meter::new(pool.clone(), 300)
+            .for_wallet(true)
+            .reserve(5)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM model_usage")
             .execute(&pool)
             .await
@@ -391,6 +445,89 @@ mod tests {
         pool.close().await;
         assert!(matches!(meter.reserve(1).await, Err(Failure::Unavailable)));
         assert!(matches!(meter.snapshot().await, Err(Failure::Unavailable)));
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod protected_tests {
+    use super::*;
+    use serde_json::json;
+    use sqlx::postgres::PgConnectOptions;
+    use tokio::task::JoinSet;
+
+    #[tokio::test]
+    async fn concurrent_public_calls_cannot_consume_the_enrolled_reserve() {
+        let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+        let admin = PgPool::connect(&url).await.unwrap();
+        let schema = format!("protected_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let pool = PgPool::connect_with(
+            url.parse::<PgConnectOptions>()
+                .unwrap()
+                .options([("search_path", schema.as_str())]),
+        )
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../schema.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut jobs = JoinSet::new();
+        for n in 0..48 {
+            let meter = Meter::new(pool.clone(), 1000);
+            jobs.spawn(async move {
+                let faq = n % 2 == 0;
+                let tier = if faq {
+                    meter.for_faq()
+                } else {
+                    meter.for_wallet(false)
+                };
+                (faq, tier.reserve(50).await)
+            });
+        }
+        let mut counts = [0; 2];
+        let mut successful = None;
+        while let Some(done) = jobs.join_next().await {
+            let (faq, res) = done.unwrap();
+            match res {
+                Ok(hold) => {
+                    counts[usize::from(faq)] += 1;
+                    if faq {
+                        successful = Some(hold);
+                    }
+                }
+                Err(Failure::Busy) => {}
+                _ => panic!("only budget rejections are allowed"),
+            }
+        }
+        assert_eq!(counts, [8, 7]);
+        let meter = Meter::new(pool.clone(), 1000);
+        assert!(meter.reserve(1).await.is_err());
+        assert!(meter.for_faq().reserve(1).await.is_err());
+        assert_eq!(meter.snapshot().await.unwrap().reserved, 750);
+        successful
+            .unwrap()
+            .finish(
+                Wire::Ollama,
+                Some(&json!({"prompt_eval_count":20,"eval_count":10})),
+            )
+            .await
+            .unwrap();
+        assert!(meter.for_faq().reserve(21).await.is_err());
+        assert!(meter.reserve(1).await.is_err());
+        drop(meter.for_faq().reserve(20).await.unwrap());
+        drop(meter.for_wallet(true).reserve(250).await.unwrap());
+        assert!(meter.for_wallet(true).reserve(1).await.is_err());
+        let usage = meter.snapshot().await.unwrap();
+        assert_eq!(usage.input + usage.output + usage.reserved, 1000);
+        pool.close().await;
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
             .execute(&admin)
             .await

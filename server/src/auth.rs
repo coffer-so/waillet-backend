@@ -10,12 +10,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const AUD: &str = "cwallet-agent";
 const ISS: &str = "cwallet";
 pub type History = VecDeque<(String, String)>;
+pub(super) type Input<T> = std::result::Result<Json<T>, axum::extract::rejection::JsonRejection>;
+
+fn uuid_v4(id: Uuid) -> bool {
+    id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     pub address: String,
     pub device: Uuid,
+}
+pub(super) struct ValidIdentity(Identity);
+
+impl Identity {
+    pub(super) fn validate(self) -> Result<ValidIdentity> {
+        address(&self.address)?;
+        if !uuid_v4(self.device) {
+            return Err(Failure::Invalid);
+        }
+        Ok(ValidIdentity(self))
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +40,37 @@ pub struct Proof {
     pub device: Uuid,
     pub nonce: String,
     pub signature: String,
+}
+
+// Parsing is bounded by the request size. Reserve a login slot before performing
+// signature verification or accessing the one-use challenge in PostgreSQL.
+pub(super) struct ParsedProof {
+    proof: Proof,
+    nonce: Uuid,
+    key: VerifyingKey,
+    sig: Signature,
+}
+
+impl Proof {
+    pub(super) fn parse(self) -> Result<ParsedProof> {
+        let pk = address(&self.address)?;
+        let nonce = Uuid::parse_str(&self.nonce).map_err(|_| Failure::Unauthorized)?;
+        if !uuid_v4(self.device) || !uuid_v4(nonce) || self.nonce != nonce.simple().to_string() {
+            return Err(Failure::Unauthorized);
+        }
+        let key = VerifyingKey::from_bytes(&pk.to_bytes()).map_err(|_| Failure::Unauthorized)?;
+        let sig = STANDARD
+            .decode(&self.signature)
+            .ok()
+            .and_then(|b| Signature::from_slice(&b).ok())
+            .ok_or(Failure::Unauthorized)?;
+        Ok(ParsedProof {
+            proof: self,
+            nonce,
+            key,
+            sig,
+        })
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub struct Claims {
@@ -82,16 +129,51 @@ impl Store {
         sqlx::query("DELETE FROM chat_admissions WHERE latest_at <= now() - interval '60 seconds'")
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM inference_clients WHERE expires_at <= now()")
+            .execute(&self.pool)
+            .await?;
         sqlx::query("DELETE FROM faq_events WHERE admitted_at <= now() - interval '1 hour'")
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    pub async fn admit_chat(&self, address: &str) -> Result<()> {
+    pub(super) async fn load_turn(&self, c: &Claims, id: Uuid) -> Result<(Chat, bool)> {
+        // Read a live session and the operator grant together. A stale turn
+        // cannot create a chat, refresh its TTL or claim a different signer.
+        let (revision, DbJson(history), enrolled) =
+            sqlx::query_as::<_, (i64, DbJson<History>, bool)>(
+                "SELECT revision, history, EXISTS (
+                SELECT 1 FROM inference_clients WHERE wallet_hash=sha256($4)
+                AND expires_at > clock_timestamp()
+             ) FROM chats
+             WHERE address=$1 AND device=$2 AND session=$3 AND expires_at>now()",
+            )
+            .bind(&c.sub)
+            .bind(c.device)
+            .bind(id)
+            .bind(c.sub.as_bytes())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(Failure::Conflict)?;
+        Ok((
+            Chat {
+                id,
+                revision,
+                history,
+            },
+            enrolled,
+        ))
+    }
+
+    pub(super) async fn begin_chat(
+        &self,
+        address: &str,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(if self.demo { ADMIT_DEMO } else { ADMIT_CHAT })
             .bind(address.as_bytes())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if result.rows_affected() != 1 {
             return Err(if self.demo {
@@ -100,32 +182,23 @@ impl Store {
                 Failure::Busy
             });
         }
-        Ok(())
+        Ok(tx)
     }
 
-    pub async fn challenge(&self, id: Identity) -> Result<String> {
-        address(&id.address)?;
-        if id.device.get_version_num() != 4 || id.device.get_variant() != uuid::Variant::RFC4122 {
-            return Err(Failure::Invalid);
-        }
+    pub(super) async fn challenge(&self, ValidIdentity(id): ValidIdentity) -> Result<String> {
         let nonce = Uuid::new_v4();
         sqlx::query("INSERT INTO challenges (nonce,address,device,expires_at) VALUES ($1,$2,$3,now()+interval '60 seconds')")
             .bind(nonce).bind(id.address).bind(id.device).execute(&self.pool).await?;
         Ok(nonce.simple().to_string())
     }
 
-    pub async fn login(&self, p: Proof) -> Result<Value> {
-        let pk = address(&p.address)?;
-        let nonce = Uuid::parse_str(&p.nonce).map_err(|_| Failure::Unauthorized)?;
-        if p.nonce != nonce.simple().to_string() {
-            return Err(Failure::Unauthorized);
-        }
-        let key = VerifyingKey::from_bytes(&pk.to_bytes()).map_err(|_| Failure::Unauthorized)?;
-        let sig = STANDARD
-            .decode(p.signature)
-            .ok()
-            .and_then(|b| Signature::from_slice(&b).ok())
-            .ok_or(Failure::Unauthorized)?;
+    pub(super) async fn login(&self, parsed: ParsedProof) -> Result<Value> {
+        let ParsedProof {
+            proof: p,
+            nonce,
+            key,
+            sig,
+        } = parsed;
         key.verify_strict(
             challenge_text(&p.address, p.device, &p.nonce).as_bytes(),
             &sig,
@@ -220,6 +293,14 @@ impl Store {
         if res.rows_affected() != 1 {
             return Err(Failure::Conflict);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    async fn admit_chat(&self, address: &str) -> Result<()> {
+        self.begin_chat(address).await?.commit().await?;
         Ok(())
     }
 }

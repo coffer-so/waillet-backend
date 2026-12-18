@@ -2,6 +2,10 @@ name: waillet
 
 x-service: &service
   restart: unless-stopped
+  ulimits:
+    nofile:
+      soft: 4096
+      hard: 4096
   logging:
     driver: local
     options:
@@ -19,7 +23,10 @@ x-runtime: &runtime
 services:
   db:
     <<: *service
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    cpus: 0.50
+    mem_limit: 260m
+    pids_limit: 128
     network_mode: none
     command: [postgres, -c, listen_addresses=, -c, hba_file=/etc/waillet_hba.conf,
               -c, log_min_error_statement=panic, -c, log_error_verbosity=terse,
@@ -46,6 +53,9 @@ services:
 
   api:
     <<: *runtime
+    cpus: 1.0
+    mem_limit: 240m
+    pids_limit: 96
     build: .
     stop_grace_period: 50s
     env_file:
@@ -81,6 +91,9 @@ services:
 
   telegram:
     <<: *runtime
+    cpus: 0.25
+    mem_limit: 90m
+    pids_limit: 64
     profiles: [telegram]
     init: true
     command: ["telegram"]

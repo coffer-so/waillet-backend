@@ -53,3 +53,13 @@ BEGIN
             ON CONFLICT DO NOTHING;
     END IF;
 END $$;
+
+-- No HTTP, chat or Telegram enrollment. An operator grants expiring access
+-- to the SHA-256 digest of the canonical, signed Solana login address.
+CREATE TABLE IF NOT EXISTS inference_clients (
+    wallet_hash bytea PRIMARY KEY CHECK (octet_length(wallet_hash) = 32),
+    expires_at timestamptz NOT NULL
+);
+-- Charges include outstanding calls. Unknown usage stays charged until UTC rollover.
+ALTER TABLE model_usage ADD COLUMN IF NOT EXISTS faq_charged bigint NOT NULL DEFAULT 0 CHECK (faq_charged >= 0);
+ALTER TABLE model_usage ADD COLUMN IF NOT EXISTS guest_charged bigint NOT NULL DEFAULT 0 CHECK (guest_charged >= 0);

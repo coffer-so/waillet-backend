@@ -25,8 +25,8 @@ apt-get update
 apt-get install docker.io docker-compose-v2 docker-buildx nginx certbot ufw \
   fail2ban unattended-upgrades python3-jwt python3-cryptography gunicorn sudo
 systemctl enable --now docker fail2ban
-docker pull postgres:16-alpine
-docker pull debian:bookworm-slim
+docker pull postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+docker pull debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 cd /opt/waillet
 install -d -m 700 /etc/waillet
 test -e /etc/waillet/.env || install -m 600 deploy/.env.example /etc/waillet/.env
@@ -104,9 +104,17 @@ docker exec -i -u postgres waillet-db-1 pg_restore -U postgres -d waillet \
 
 ## Runtime isolation
 
+The local and production profiles inherit the same limits from [compose.yaml](../compose.yaml). CPU values are ceilings per container. Both soft and hard limits on open files apply per process.
+
+| Service | CPUs | Memory | PIDs | Open files |
+|---|---:|---:|---:|---:|
+| PostgreSQL | 0.50 | 260 MiB | 128 | 4,096 |
+| API | 1.00 | 240 MiB | 96 | 4,096 |
+| Telegram | 0.25 | 90 MiB | 64 | 4,096 |
+
 The production API and Telegram images use a scratch filesystem containing three binaries, glibc runtime libraries, DNS configuration and license text. They have no shell or package manager. Both run as 10001:10001 with a read-only root filesystem, all capabilities dropped, no new privileges and an active seccomp filter. PostgreSQL uses a separate container. Only the API sees its Unix socket. Neither runtime has a Docker socket. The watcher alone has a bounded temporary heartbeat directory.
 
-After readiness and before recording a new release, `deploy/isolation.py` checks the expected containers and live processes, UID/GID, namespaces, credentials, mounts, ports and selected forbidden paths. Missing evidence rejects the candidate and triggers rollback. To repeat on the host as root, run
+After readiness and before recording a new release, `deploy/isolation.py` checks all three containers' health and configured resource limits twice. It checks PostgreSQL network isolation and the API and watcher processes, UID/GID, namespaces, credentials, mounts, ports and selected forbidden paths. Missing evidence rejects the candidate and triggers application rollback. To repeat on the host as root, run
 
 ~~~sh
 cd /opt/waillet
@@ -114,6 +122,12 @@ python3 -I -c 'import sys; sys.path.insert(0,"/opt/waillet"); from deploy.isolat
 ~~~
 
 The check is specific to the production topology. Review intentional Compose or engine changes before activation. It is a point-in-time check and does not guarantee immunity to new vulnerabilities.
+
+## Updating pinned images
+
+Review the [Docker Hub image index digests](https://docs.docker.com/build/building/best-practices/#pin-base-image-versions) monthly and when security fixes ship. Inspect each upstream tag with `docker buildx imagetools inspect` and confirm Linux amd64 and arm64 support. Pin the top-level digest for the Dockerfile syntax image, Rust, Debian and PostgreSQL. Change Debian in both Dockerfiles. Keep the two pulls above in sync. Run `python3 -B -m unittest discover -s tests -p isolation.py` with Compose installed.
+
+For an existing host, pause releases, retain the previous configuration and back up PostgreSQL. Pre-pull both pinned images using the first-install commands. Install `compose.yaml`, `deploy/production.yaml`, `deploy/runtime/Dockerfile` and `deploy/isolation.py` together. Deploy a freshly built archive so the runtime uses the new Debian libraries. Allow for a brief database restart as Compose recreates the container with its existing data volume. Verify the three healthy services, isolation check and smoke probe. Application rollback leaves the database and host configuration in place.
 
 ## Release trust
 

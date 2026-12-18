@@ -14,7 +14,14 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 const DAY: Duration = Duration::from_secs(86_400);
 const MINUTE: Duration = Duration::from_secs(60);
-type Calls = VecDeque<(Instant, IpAddr, Option<String>)>;
+type Calls = VecDeque<(Instant, IpAddr, Option<String>, bool)>;
+
+fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+        v4 => v4,
+    }
+}
 
 fn single_ip(raw: &str) -> Result<IpAddr> {
     let ip = raw
@@ -61,12 +68,37 @@ impl FromRequestParts<App> for Visitor {
     }
 }
 
+#[derive(Default)]
+struct AuthWindow(Mutex<VecDeque<(Instant, IpAddr)>>);
+
+impl AuthWindow {
+    fn admit(&self, ip: IpAddr, total: usize, per_network: usize) -> Result<()> {
+        let ip = network(ip);
+        let mut recent = self.0.lock().unwrap();
+        let now = Instant::now();
+        recent.retain(|(at, _)| now.duration_since(*at) < MINUTE);
+        if recent.len() >= total
+            || recent.iter().filter(|(_, key)| *key == ip).count() >= per_network
+        {
+            return Err(Failure::Busy);
+        }
+        recent.push_back((now, ip));
+        Ok(())
+    }
+}
+
 pub(super) struct Memory {
     demo: bool,
     chat: Mutex<Calls>,
     reads: Mutex<Calls>,
     opened: Mutex<VecDeque<(Instant, String, bool)>>,
     inference: Semaphore,
+    guest: Semaphore,
+    registrations: AuthWindow,
+    login_checks: AuthWindow,
+    rejected_auth: AuthWindow,
+    challenge_slots: Semaphore,
+    login_slots: Semaphore,
     pub(crate) faq: Semaphore,
     rpc: Semaphore,
 }
@@ -83,9 +115,62 @@ impl Memory {
             reads: Mutex::default(),
             opened: Mutex::default(),
             inference: Semaphore::new(2),
+            guest: Semaphore::new(1),
+            registrations: AuthWindow::default(),
+            login_checks: AuthWindow::default(),
+            rejected_auth: AuthWindow::default(),
+            challenge_slots: Semaphore::new(2),
+            login_slots: Semaphore::new(2),
             faq: Semaphore::new(4),
             rpc: Semaphore::new(8),
         }
+    }
+
+    // Keep malformed requests and rejected credentials out of the signed read pool.
+    pub fn check_auth<T, E: axum::response::IntoResponse>(
+        &self,
+        ip: IpAddr,
+        checked: std::result::Result<T, E>,
+    ) -> axum::response::Result<T> {
+        match checked {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.rejected_auth.admit(ip, 120, 30)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    // A surge of new challenges cannot occupy the slots needed to redeem existing nonces.
+    pub fn challenge(&self, ip: IpAddr) -> Result<SemaphorePermit<'_>> {
+        let permit = self
+            .challenge_slots
+            .try_acquire()
+            .map_err(|_| Failure::Busy)?;
+        self.registrations.admit(ip, 60, 12)?;
+        Ok(permit)
+    }
+
+    pub fn login(&self, ip: IpAddr) -> Result<SemaphorePermit<'_>> {
+        let permit = self.login_slots.try_acquire().map_err(|_| Failure::Busy)?;
+        self.login_checks.admit(ip, 60, 12)?;
+        Ok(permit)
+    }
+
+    // Only the operator-enrolled, verified login can use the second slot
+    // and the last five minute / 250 daily turns. Unrelated IPs share this cap.
+    pub fn reserve_wallet(
+        &self,
+        ip: IpAddr,
+        address: &str,
+        enrolled: bool,
+    ) -> Result<(SemaphorePermit<'_>, Option<SemaphorePermit<'_>>)> {
+        if enrolled {
+            return Ok((self.reserve(ip, Some(address))?, None));
+        }
+        let permit = self.guest.try_acquire().map_err(|_| Failure::Busy)?;
+        let global = self.reserve_as(ip, Some(address), true)?;
+        Ok((global, Some(permit)))
     }
 
     // Bound the queue by admitting through reserve(ip,None) first.
@@ -104,6 +189,15 @@ impl Memory {
     }
 
     pub fn reserve(&self, ip: IpAddr, address: Option<&str>) -> Result<SemaphorePermit<'_>> {
+        self.reserve_as(ip, address, false)
+    }
+
+    fn reserve_as(
+        &self,
+        ip: IpAddr,
+        address: Option<&str>,
+        guest: bool,
+    ) -> Result<SemaphorePermit<'_>> {
         let chat = address.is_some();
         let (slots, requests, budget, burst, per_ip, window) = if chat && self.demo {
             (&self.inference, &self.chat, 1000, 20, 18, DAY)
@@ -115,31 +209,28 @@ impl Memory {
         let slot = slots.try_acquire().map_err(|_| Failure::Busy)?;
         let mut list = requests.lock().unwrap();
         let now = Instant::now();
-        let ip = match ip.to_canonical() {
-            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
-            v4 => v4,
-        };
-        list.retain(|(at, _, _)| now.duration_since(*at) < window);
+        let ip = network(ip);
+        list.retain(|(at, _, _, _)| now.duration_since(*at) < window);
         let minute = list
             .iter()
             .rev()
-            .take_while(|(at, _, _)| now.duration_since(*at) < MINUTE);
-        if list.len() >= budget
+            .take_while(|(at, _, _, _)| now.duration_since(*at) < MINUTE);
+        // Preserve the aggregate ceiling across tiers. Unregistered callers
+        // sharing a NAT cannot spend the registered network's allowance.
+        let matching = |(_, net, owner, open): &&(Instant, IpAddr, Option<String>, bool)| {
+            (*net == ip && *open == guest) || (chat && address == owner.as_deref())
+        };
+        if (guest
+            && (list.iter().filter(|row| row.3).count() >= 750
+                || minute.clone().filter(|row| row.3).count() >= 15))
+            || list.len() >= budget
             || minute.clone().count() >= burst
-            || minute
-                .filter(|(_, net, owner)| *net == ip || (chat && address == owner.as_deref()))
-                .count()
-                >= per_ip
-            || (chat
-                && list
-                    .iter()
-                    .filter(|(_, net, owner)| *net == ip || address == owner.as_deref())
-                    .count()
-                    >= if self.demo { 300 } else { 30 })
+            || minute.filter(matching).count() >= per_ip
+            || (chat && list.iter().filter(matching).count() >= if self.demo { 300 } else { 30 })
         {
             return Err(Failure::Busy);
         }
-        list.push_back((now, ip, address.map(str::to_owned)));
+        list.push_back((now, ip, address.map(str::to_owned), guest));
         Ok(slot)
     }
 }
@@ -150,6 +241,45 @@ mod tests {
 
     fn peer(n: u8) -> IpAddr {
         [192, 0, 2, n].into()
+    }
+
+    #[test]
+    fn open_clients_cannot_spend_the_reserved_slots() {
+        let m = Memory::with_demo(true);
+        let _first = m.reserve_wallet(peer(1), "first", false).unwrap();
+        assert!(m.reserve_wallet(peer(2), "second", false).is_err());
+        assert!(m.reserve_wallet(peer(3), "registered", true).is_ok());
+        drop(_first);
+        for i in 2..=15 {
+            drop(
+                m.reserve_wallet(peer(i), &format!("guest-{i}"), false)
+                    .unwrap(),
+            );
+        }
+        assert!(m.reserve_wallet(peer(16), "extra", false).is_err());
+        assert!(m.reserve_wallet(peer(17), "registered", true).is_ok());
+        let before = Instant::now() - 2 * MINUTE;
+        *m.chat.lock().unwrap() =
+            VecDeque::from(vec![(before, peer(2), Some("open".into()), true); 750]);
+        assert!(m.reserve_wallet(peer(18), "another", false).is_err());
+        assert!(m.reserve_wallet(peer(19), "registered", true).is_ok());
+    }
+
+    #[test]
+    fn separate_challenge_capacity_preserves_existing_wallet_reads() {
+        let m = Memory::new();
+        for n in 1..=12 {
+            drop(
+                m.challenge(format!("2001:db8::{n}").parse().unwrap())
+                    .unwrap(),
+            );
+        }
+        assert!(m.challenge("2001:db8::ab".parse().unwrap()).is_err());
+        for i in 1..=48 {
+            drop(m.challenge(peer(i)).unwrap());
+        }
+        assert!(m.challenge(peer(70)).is_err());
+        assert!(m.reserve(peer(70), None).is_ok());
     }
 
     #[test]
@@ -216,6 +346,19 @@ mod tests {
     }
 
     #[test]
+    fn registered_network_pool_survives_shared_nat_exhaustion() {
+        let m = Memory::new();
+        for n in 1..=5 {
+            drop(
+                m.reserve_wallet(peer(1), &format!("guest-{n}"), false)
+                    .unwrap(),
+            );
+        }
+        assert!(m.reserve_wallet(peer(1), "another-guest", false).is_err());
+        assert!(m.reserve_wallet(peer(1), "enrolled", true).is_ok());
+    }
+
+    #[test]
     fn unrelated_wallets_share_burst_capacity_but_not_read_slots() {
         let limits = Memory::new();
         for n in 1..=20 {
@@ -248,6 +391,7 @@ mod tests {
                     now - MINUTE * minute,
                     peer(1),
                     Some("owner".into()),
+                    false,
                 ));
             }
         }
@@ -264,7 +408,12 @@ mod tests {
             let mut list = limits.chat.lock().unwrap();
             list.clear();
             for n in (1..=1000).rev() {
-                list.push_back((now - MINUTE * n, peer((n % 200) as u8), Some(n.to_string())));
+                list.push_back((
+                    now - MINUTE * n,
+                    peer((n % 200) as u8),
+                    Some(n.to_string()),
+                    false,
+                ));
             }
         }
         assert!(matches!(

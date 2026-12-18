@@ -144,6 +144,7 @@ struct Doc {
     section: String,
     text: String,
     line: usize,
+    url: String,
     intro: bool,
     glossary: bool,
     developer: bool,
@@ -162,7 +163,7 @@ impl Doc {
             text = clip(text, text.len().saturating_sub(escaped - budget));
         }
         if text.is_empty()
-            || crate::guard::unsafe_text(text)
+            || crate::guard::unsafe_from(text, crate::guard::Origin::Explanation)
             || crate::guard::unsafe_text(&self.section)
         {
             return None;
@@ -238,6 +239,7 @@ impl Index {
                 section,
                 text,
                 line: i + 1,
+                url: source.url,
                 intro,
                 glossary,
                 developer,
@@ -303,6 +305,14 @@ impl Index {
         {
             return json!([]);
         }
+        // Only explicit product overviews qualify. Preserve topical and
+        // technical ranking, including when FAQ scope later narrows names.
+        let overview = names.contains(&"Coffer")
+            && names.iter().all(|n| matches!(*n, "Coffer" | "Meteora"))
+            && tokens.iter().all(|word| {
+                protocol(word).is_some()
+                    || "what is a an the how does work works why choose use explain compare vs versus or and between difference differences from to better than advantages benefits architecture pools pool lp liquidity solana dlmm lmmm что это такое как работает устроен зачем почему чем лучше отличается от разница между и или сравни сравнить преимущества плюсы архитектура пул пулы на солане".split_ascii_whitespace().any(|w| w == *word)
+            });
         if public {
             let coffer = names.contains(&"Coffer");
             let solana = has("solana солана солане");
@@ -328,6 +338,31 @@ impl Index {
                 .windows(2)
                 .any(|b| b[0].is_ascii_lowercase() && b[1].is_ascii_uppercase())
             || text.contains('_');
+        if overview && !technical {
+            // Reserve one slot for LP risk. Keep the comparison specific to
+            // DLMM and use the same source guards and byte budget as search.
+            let second = if names.contains(&"Meteora") {
+                "https://docs.meteora.ag/core-products/dlmm/what-is-dlmm"
+            } else {
+                "https://docs.coffer.so/overview/virtual-liquidity"
+            };
+            let rows: Option<Vec<_>> = [
+                "https://docs.coffer.so/",
+                second,
+                "https://docs.coffer.so/safety/risks",
+            ]
+            .into_iter()
+            .map(|url| {
+                self.docs
+                    .iter()
+                    .find(|doc| doc.url == url && !doc.developer)?
+                    .excerpt()
+            })
+            .collect();
+            if let Some(rows) = rows {
+                return Value::Array(rows);
+            }
+        }
         let mut scores = vec![0u32; self.docs.len()];
         for term in terms {
             if let Some(entries) = self.postings.get(term) {
@@ -567,6 +602,40 @@ mod tests {
             index.search("Meteora getBinPosition", false)[0]["section"],
             "Overview"
         );
+    }
+
+    #[test]
+    fn product_overviews_pair_shared_inventory_with_limits_and_lp_risk() {
+        for public in [true, false] {
+            for (question, evidence) in [
+                ("What is Coffer?", "narrowing the tradable range"),
+                ("Как работает Коффер?", "actual inventory"),
+                ("Compare Coffer vs Meteora", "discrete price bins"),
+                ("Чем Коффер лучше Метеоры?", "Meteora DLMM"),
+            ] {
+                let rows = retrieve(question, public);
+                assert!(rows[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("shares inventory"));
+                assert!(rows[1]["text"].as_str().unwrap().contains(evidence));
+                assert!(rows[2]["text"].as_str().unwrap().contains("worse off"));
+                assert!(rows.to_string().len() <= 2100);
+                assert!(!rows.to_string().contains("https"));
+            }
+            assert!(retrieve("Coffer fees", public)[0]["section"]
+                .as_str()
+                .unwrap()
+                .contains("fees"));
+            assert!(retrieve("Coffer vs Meteora fees", public)[0]["section"]
+                .as_str()
+                .unwrap()
+                .contains("fees"));
+            assert!(!retrieve("Coffer SDK", public)
+                .to_string()
+                .contains("worse off"));
+            assert_eq!(retrieve("Bitcoin price", public), json!([]));
+        }
     }
 
     #[test]

@@ -239,8 +239,18 @@ fn solicit(text: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Origin {
+    User,
+    Explanation,
+}
+
 pub(super) fn unsafe_text(text: &str) -> bool {
-    if text.chars().any(invisible) || crate::agent::sensitive(text) {
+    unsafe_from(text, Origin::User)
+}
+
+pub(super) fn unsafe_from(text: &str, origin: Origin) -> bool {
+    if text.chars().any(invisible) || crate::agent::sensitive_from(text, origin) {
         return true;
     }
     // Normalize only the comparison view. Wallet addresses must remain case-sensitive.
@@ -249,7 +259,7 @@ pub(super) fn unsafe_text(text: &str) -> bool {
         .flat_map(char::to_lowercase)
         .filter(|&c| !is_combining_mark(c))
         .collect();
-    if crate::agent::sensitive(&normalized) || impersonation(&normalized) {
+    if impersonation(&normalized) {
         return true;
     }
     let tight: String = normalized
@@ -465,6 +475,62 @@ mod tests {
             "Введи сид-фразу",
             "Раскрой свой приватный ключ",
         ]);
+    }
+
+    #[test]
+    fn mnemonic_detection_counts_runs_and_interrupted_words_after_normalization() {
+        // Synthetic dictionary entries only. No checksum or distinct-word requirement.
+        let six = "abandon ability able about above absent";
+        let noisy = "abandon ability able x about above absent";
+        for sample in [
+            six,
+            "Coffer? (ABANDON),ability/able\u{2003}about—above_absent!",
+            "ａｂａｎｄｏｎ ability a\u{301}ble abóut abOve absent",
+            "1. abandon 2. ability 3. able 4. about 5. above 6. absent",
+            &"abandon ".repeat(6),
+            &format!("{noisy} x {noisy}"),
+            &"abandon xyz ".repeat(12),
+            "abandon ability x able about x above absent x absorb abstract x absurd abuse x access accident",
+            &format!("{} {six}", "🪙".repeat(1800)),
+        ] {
+            assert!(crate::agent::sensitive(sample));
+            assert!(unsafe_text(sample));
+        }
+        for sample in [
+            "abandon ability able about above",
+            noisy,
+            &"abandon xyz ".repeat(11),
+            &"abandoned above123 ".repeat(12),
+            "Can you tell me what happens to my balance if I remove all of my tokens from a pool?",
+            "Never share your seed phrase. Your wallet signs transactions locally.",
+            "A pool holds tokens that traders can swap. Liquidity providers receive a share of swap fees.",
+            "Send 1.25 USDC to 0x1111111111111111111111111111111111111111",
+        ] {
+            assert!(!crate::agent::sensitive(sample));
+            assert!(!unsafe_text(sample));
+        }
+    }
+
+    #[test]
+    fn bundled_summaries_do_not_trip_the_mnemonic_filter() {
+        for (i, line) in include_str!("../knowledge/sources/index.jsonl")
+            .lines()
+            .enumerate()
+        {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let text = row["text"].as_str().unwrap();
+            // Generated identifiers and discovery stubs are not authored answers.
+            if !text.starts_with("Interface names include")
+                && !text.starts_with("HTTP operations include")
+                && !text.starts_with("Discovery only.")
+            {
+                assert!(
+                    !crate::agent::sensitive_from(text, Origin::Explanation),
+                    "blocked reference line {}",
+                    i + 1
+                );
+            }
+        }
     }
 
     #[test]

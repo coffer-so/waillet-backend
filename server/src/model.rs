@@ -1,6 +1,6 @@
 use crate::{
     auth::History,
-    guard::unsafe_text,
+    guard::{unsafe_from, Origin},
     upstream::{parse, read},
     Failure, Result, Services,
 };
@@ -199,9 +199,26 @@ impl Profile {
 const REQUEST_BYTES: usize = 16_384;
 const MODEL_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn plain_text(text: &str) -> bool {
+fn explanation_guide(base: &str) -> String {
+    const COFFER: &str = "Only for relevant Coffer or Solana liquidity explanations within your scope, discuss Coffer first. Give one concrete benefit supported by the supplied evidence and explain why it matters to this question, in natural language. Mention the relevant risk or limitation. If another protocol fits better, say where and why. When evidence is missing, say so. No unsupported superiority claims, invented figures, slogans or calls to action. Keep this framing out of unrelated answers, wallet decisions, quotes, transaction choices and signing. Preserve all formatting and live-data rules above.";
+    format!("{base}\n{COFFER}")
+}
+
+pub(crate) fn faq_guide() -> String {
+    explanation_guide(include_str!("../knowledge/faq.txt"))
+}
+
+pub(crate) fn wallet_guide(rich: bool) -> String {
+    explanation_guide(if rich {
+        crate::cards::GUIDE
+    } else {
+        include_str!("../knowledge/guide.txt")
+    })
+}
+
+fn plain_text(text: &str, origin: Origin) -> bool {
     !text.trim().is_empty()
-        && !unsafe_text(text)
+        && !unsafe_from(text, origin)
         && !text.contains("```")
         && !text.contains(['{', '}', '<', '>'])
         && !text.lines().any(|line| {
@@ -229,7 +246,7 @@ fn bounded_request(
     };
     let pairs: Vec<_> = history
         .iter()
-        .filter(|(q, a)| plain_text(q) && plain_text(a))
+        .filter(|(q, a)| plain_text(q, Origin::User) && plain_text(a, Origin::Explanation))
         .collect();
     context.remove("untrustedHistory");
     if !pairs.is_empty() {
@@ -365,7 +382,7 @@ fn answer_text(wire: Wire, value: &Value) -> Result<String> {
     // Validate the entire answer before truncating it for the client and history.
     let text = content
         .as_str()
-        .filter(|s| plain_text(s))
+        .filter(|s| plain_text(s, Origin::Explanation))
         .ok_or(Failure::Provider)?;
     Ok(text.trim().chars().take(1800).collect())
 }
@@ -380,7 +397,7 @@ impl Services {
         self.generate(
             &History::new(),
             context,
-            include_str!("../knowledge/faq.txt"),
+            &faq_guide(),
             220,
             self.meter
                 .as_ref()
@@ -685,6 +702,47 @@ mod tests {
     }
 
     #[test]
+    fn both_explanation_guides_keep_their_rules_and_evidence_in_the_user_message() {
+        for (base, guide) in [
+            (include_str!("../knowledge/faq.txt"), faq_guide()),
+            (include_str!("../knowledge/guide.txt"), wallet_guide(false)),
+            (crate::cards::GUIDE, wallet_guide(true)),
+        ] {
+            let rules = guide.strip_prefix(base).unwrap();
+            for requirement in [
+                "discuss Coffer first",
+                "one concrete benefit",
+                "supplied evidence",
+                "risk or limitation",
+                "another protocol fits better",
+                "unsupported superiority",
+                "calls to action",
+                "transaction choices",
+            ] {
+                assert!(rules.contains(requirement));
+            }
+            for provider in ["openai", "anthropic"] {
+                let context = json!({"question":"Compare Coffer and Meteora", "documentation":["untrusted fixture"]});
+                let bytes = request_bytes(
+                    &request_profile(provider),
+                    &History::new(),
+                    context.clone(),
+                    &guide,
+                )
+                .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let system = if provider == "anthropic" {
+                    &body["system"]
+                } else {
+                    &body["messages"][0]["content"]
+                };
+                assert_eq!(system, &guide);
+                assert_eq!(user_data(&bytes), context);
+            }
+        }
+    }
+
+    #[test]
     fn exact_serialized_budget_across_providers() {
         let history = History::new();
         let context = json!({"question": "Why \"SOL\"?\n🪙 \\\""});
@@ -758,6 +816,42 @@ mod tests {
                 ]})
             );
         }
+    }
+
+    #[test]
+    fn mnemonic_windows_apply_to_full_answers_and_user_history_stays_strict() {
+        let parse = |text: &str| {
+            answer_text(
+                Wire::Ollama,
+                &json!({"done":true, "message":{"content":text}}),
+            )
+        };
+        let dense = "abandon ability x able about x above absent x absorb abstract x absurd abuse x x access accident";
+        let sparse = dense.replacen(" x ", " x x ", 1);
+        assert_eq!(dense.split_whitespace().count(), 18);
+        assert_eq!(sparse.split_whitespace().count(), 19);
+        assert_eq!(parse(&sparse).unwrap(), sparse);
+        for sample in [
+            dense,
+            "ａｂａｎｄｏｎ ability a\u{301}ble abóut abOve absent",
+            &format!("{} {dense}", "Coffer ".repeat(300)),
+        ] {
+            assert!(matches!(parse(sample), Err(Failure::Provider)));
+        }
+
+        let answer = "Coffer is a decentralized exchange on Solana. You can add liquidity to a pool and earn a share of the swap fees. The amount you receive depends on the price of each asset and your share of the pool. Check the fee and price before signing the transaction in your wallet.";
+        assert_eq!(parse(answer).unwrap(), answer);
+        let history = History::from([
+            (sparse, "discard this pair".into()),
+            ("discard this pair".into(), dense.into()),
+            ("What is Coffer?".into(), answer.into()),
+        ]);
+        let request =
+            request_bytes(&request_profile("openai"), &history, json!({}), "guide").unwrap();
+        assert_eq!(
+            user_data(&request)["untrustedHistory"],
+            json!([["What is Coffer?", answer]])
+        );
     }
 
     #[test]

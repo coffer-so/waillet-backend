@@ -112,22 +112,42 @@ struct Question {
     ui_version: Option<u8>,
 }
 
-async fn challenge(State(s): State<App>, Visitor(ip): Visitor, Json(id): Json<Identity>) -> Reply {
-    let _slot = s.memory.reserve(ip, None)?;
+async fn challenge(
+    State(s): State<App>,
+    Visitor(ip): Visitor,
+    body: auth::Input<Identity>,
+) -> axum::response::Result<Json<Value>> {
+    let Json(id) = s.memory.check_auth(ip, body)?;
+    let id = s.memory.check_auth(ip, id.validate())?;
+    let _slot = s.memory.challenge(ip)?;
     Ok(Json(json!({"nonce":s.store.challenge(id).await?})))
 }
-async fn login(State(s): State<App>, Visitor(ip): Visitor, Json(proof): Json<Proof>) -> Reply {
-    let _slot = s.memory.reserve(ip, None)?;
+async fn login(
+    State(s): State<App>,
+    Visitor(ip): Visitor,
+    body: auth::Input<Proof>,
+) -> axum::response::Result<Json<Value>> {
+    let Json(proof) = s.memory.check_auth(ip, body)?;
+    let proof = s.memory.check_auth(ip, proof.parse())?;
+    let _slot = s.memory.login(ip)?;
     Ok(Json(s.store.login(proof).await?))
 }
-async fn reset(State(s): State<App>, Visitor(ip): Visitor, headers: HeaderMap) -> Reply {
+async fn reset(
+    State(s): State<App>,
+    Visitor(ip): Visitor,
+    headers: HeaderMap,
+) -> axum::response::Result<Json<Value>> {
+    let c = s.memory.check_auth(ip, s.store.claims(&headers))?;
     let _slot = s.memory.reserve(ip, None)?;
-    let c = s.store.claims(&headers)?;
     Ok(Json(json!({"session":s.store.current(&c,true).await?.id})))
 }
-async fn wallet(State(s): State<App>, Visitor(ip): Visitor, headers: HeaderMap) -> Reply {
+async fn wallet(
+    State(s): State<App>,
+    Visitor(ip): Visitor,
+    headers: HeaderMap,
+) -> axum::response::Result<Json<Value>> {
+    let c = s.memory.check_auth(ip, s.store.claims(&headers))?;
     let _slot = s.memory.reserve(ip, None)?;
-    let c = s.store.claims(&headers)?;
     let assets = s.services.balances(&address(&c.sub)?).await?;
     Ok(Json(
         json!({"network":"mainnet","address":c.sub,"assets":assets}),
@@ -187,16 +207,18 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question, chrome: bo
     if !metadata && guard::unsafe_text(&q.message) {
         return Err(Failure::Invalid);
     }
-    let _slot = s.memory.reserve(ip, Some(&c.sub))?;
-    let convo = s.store.current(&c, false).await?;
-    if q.session != convo.id {
-        return Err(Failure::Conflict);
-    }
+    let (convo, enrolled) = s.store.load_turn(&c, q.session).await?;
+    // A SQL cooldown rejection spends no in-memory capacity. If the
+    // process-wide gate refuses this request, the SQL transaction rolls back.
+    let admission = s.store.begin_chat(&c.sub).await?;
+    let _slot = s.memory.reserve_wallet(ip, &c.sub, enrolled)?;
     // A restart, fresh token, chain or new device cannot reset this subject's quota.
     // Charge before the first outbound request, even if a provider subsequently fails.
-    s.store.admit_chat(&c.sub).await?;
+    admission.commit().await.map_err(Failure::from)?;
     let owner = address(&c.sub)?;
-    let mut fresh = s.services.snapshot_for_turn(&owner, evm, rich).await;
+    let mut services = s.services.clone();
+    services.meter = services.meter.as_ref().map(|m| m.for_wallet(enrolled));
+    let mut fresh = services.snapshot_for_turn(&owner, evm, rich).await;
     let cards::Turn {
         answer,
         plan,
@@ -209,12 +231,11 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question, chrome: bo
             .remove("details")
             .unwrap_or(Value::Null);
         fresh["cards"] = json!(true);
-        s.services
+        services
             .present(&owner, text, &convo.history, evm, &fresh, &details)
             .await?
     } else {
-        let (answer, plan, action) = s
-            .services
+        let (answer, plan, action) = services
             .respond_with_context(&owner, text, &convo.history, evm, &fresh)
             .await?;
         let mut turn = cards::Turn {

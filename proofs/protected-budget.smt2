@@ -1,0 +1,18 @@
+; One serialized UTC admission. Charged totals include unsettled holds.
+; Other spend may include enrolled users or usage predating the migration.
+(set-logic QF_LIA)
+(declare-const budget Int)
+(declare-const faq Int)
+(declare-const guests Int)
+(declare-const other Int)
+(declare-const request Int)
+(declare-const identity Int)
+(assert (and (> budget 0) (>= faq 0) (>= guests 0) (>= other 0) (> request 0)))
+(assert (and (>= identity 0) (<= identity 2)))
+(define-fun prior () Int (+ faq guests other))
+(define-fun protected () Bool (= identity 2))
+(define-fun cap () Int (ite protected budget (div (* budget 75) 100)))
+(define-fun canFAQ () Bool (or (distinct identity 0) (<= (+ faq request) (div (* budget 35) 100))))
+(define-fun canGuests () Bool (or (distinct identity 1) (<= (+ guests request) (div (* budget 40) 100))))
+(define-fun permit () Bool (and (<= (+ prior request) cap) canFAQ canGuests))
+(define-fun after () Int (ite permit (+ prior request) prior))

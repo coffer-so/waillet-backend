@@ -1,0 +1,32 @@
+name: Dependency security
+
+on:
+  workflow_call:
+  schedule:
+    - cron: '27 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rustsec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s tests -p dependency_security.py
+      - run: rustup toolchain install 1.92.0 --profile minimal
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: python3 -B tools/check_dependencies.py
+
+  playground:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm audit --prefix tools/playground --package-lock-only --ignore-scripts --audit-level=low

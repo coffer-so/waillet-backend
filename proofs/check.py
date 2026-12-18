@@ -16,6 +16,14 @@ BINDINGS = {
         "PRIMARY KEY (address, device)",
         "CHECK (jsonb_array_length(history) <= 6)",
     ],
+    "server/src/usage.rs": [
+        "let ceiling = if faq || guest {self.share(75)} else {self.limit};",
+        "let faq_limit = self.share(35);",
+        "let guest_limit = self.share(40);",
+        "u.input_tokens::numeric + u.output_tokens + u.reserved_tokens + EXCLUDED.reserved_tokens <= $4::bigint",
+        "u.faq_charged::numeric + EXCLUDED.faq_charged <= $5::bigint",
+        "u.guest_charged::numeric + EXCLUDED.guest_charged <= $6::bigint",
+    ],
     "server/src/faq_limit.rs": [
         "LOCK TABLE faq_events IN EXCLUSIVE MODE",
         "SELECT clock_timestamp() AS ts, sha256($1) AS peer",
@@ -31,7 +39,9 @@ BINDINGS = {
     ],
     "server/src/faq.rs": ["s.store.admit_faq(ip).await?;"],
     "server/src/lib.rs": [
-        "s.store.admit_chat(&c.sub).await?;",
+        "let admission = s.store.begin_chat(&c.sub).await?;let _slot = s.memory.reserve_wallet(ip, &c.sub, enrolled)?;",
+        "admission.commit().await.map_err(Failure::from)?;",
+        "services.meter = services.meter.as_ref().map(|m| m.for_wallet(enrolled));",
         "upstream::bounded(chat_turn(&s, ip, c, q, chrome)).await",
     ],
     "server/src/auth.rs": [
@@ -40,7 +50,7 @@ BINDINGS = {
         "WHERE a.previous_at IS NULL OR a.previous_at <= clock_timestamp() - interval '60 seconds'",
         "DELETE FROM chat_admissions WHERE latest_at <= now() - interval '60 seconds'",
         "WHERE a.latest_at <= clock_timestamp() - interval '10 seconds'",
-        "sqlx::query(if self.demo { ADMIT_DEMO } else { ADMIT_CHAT }).bind(address.as_bytes()).execute(&self.pool)",
+        "sqlx::query(if self.demo { ADMIT_DEMO } else { ADMIT_CHAT }).bind(address.as_bytes()).execute(&mut *tx)",
         "if result.rows_affected() != 1 { return Err(if self.demo {Failure::Cooldown} else {Failure::Busy}); }",
         "key.verify_strict(challenge_text(&p.address, p.device, &p.nonce).as_bytes(), &sig,)",
         "DELETE FROM challenges WHERE nonce=$1 AND address=$2 AND device=$3 AND expires_at>now()",
@@ -141,6 +151,15 @@ MUTATIONS = {
         ("card eligible", "card true"),
         ("(> expires now)", "(>= expires now)"),
         ("deadline (+ now 45)))", "deadline (+ now 46)))"),
+    ],
+    "protected-budget": [
+        ("(= identity 2)", "true"),
+        ("(= identity 2)", "false"),
+        ("budget 75", "budget 76"),
+        ("budget 35", "budget 36"),
+        ("budget 40", "budget 41"),
+        ("(<= (+ prior request) cap)", "true"),
+        ("(ite permit (+ prior request) prior)", "(+ prior request)"),
     ],
     "demo-rate": [
         ("10000000", "9999999"),

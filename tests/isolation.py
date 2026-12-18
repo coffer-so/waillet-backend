@@ -6,12 +6,29 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from deploy import isolation
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def resources(cpus, memory, pids):
+    return dict(NanoCpus=int(cpus * 1_000_000_000), Memory=memory * 1024**2, PidsLimit=pids,
+                Ulimits=[dict(Name="nofile", Soft=4096, Hard=4096)])
+
+
+def database():
+    return dict(Name="/waillet-db-1", Id="c" * 64, User="", Running=True, Pid=104,
+                StartedAt="2026-01-01T00:00:00Z", Health="healthy",
+                HostConfig=dict(NetworkMode="none", **resources(0.5, 260, 128)))
 
 
 def container(telegram):
@@ -24,6 +41,7 @@ def container(telegram):
         Privileged=False, CapDrop=["ALL"], CapAdd=None, GroupAdd=None, VolumesFrom=None,
         Devices=None, DeviceRequests=None, DeviceCgroupRules=None, ReadonlyRootfs=True,
         SecurityOpt=["no-new-privileges:true"], Mounts=[],
+        **(resources(0.25, 90, 64) if telegram else resources(1, 240, 96)),
     )
     mounts = []
     if telegram:
@@ -60,7 +78,7 @@ class Isolation(unittest.TestCase):
         self.enterContext(patch.object(isolation, "PROC", self.proc))
         self.stat = self.enterContext(patch("os.statvfs", return_value=Mock(f_flag=os.ST_RDONLY)))
         self.command = self.enterContext(patch("subprocess.run"))
-        self.containers = [container(False), container(True)]
+        self.containers = [container(False), container(True), database()]
         self.command.return_value = output(self.containers)
         self.fields = dict(Uid="10001 10001 10001 10001", Gid="10001 10001 10001 10001", Groups="10001",
                            NoNewPrivs="1", Seccomp="2", Seccomp_filters="1")
@@ -100,7 +118,7 @@ class Isolation(unittest.TestCase):
         self.assertEqual(self.command.call_count, 2)
         args, kwargs = self.command.call_args
         self.assertEqual(args[0][:4], ["/usr/bin/docker", "inspect", "--type=container", "--format"])
-        self.assertEqual(args[0][-2:], ["waillet-api-1", "waillet-telegram-1"])
+        self.assertEqual(args[0][-3:], ["waillet-api-1", "waillet-telegram-1", "waillet-db-1"])
         for sensitive in (".Env", ".Args", ".Log"):
             self.assertNotIn(sensitive, args[0][4])
         self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
@@ -109,13 +127,36 @@ class Isolation(unittest.TestCase):
         self.assertTrue(kwargs["check"])
         self.assertEqual(self.stat.call_count, 3)
 
+    def test_reject_missing_relaxed_or_changed_limits_on_each_service(self):
+        for index in range(3):
+            for key, value in (
+                ("NanoCpus", 0), ("Memory", 0), ("PidsLimit", -1), ("Ulimits", None), ("Ulimits", []),
+                ("Ulimits", [dict(Name="core", Soft=4096, Hard=4096)]),
+                ("Ulimits", [dict(Name="nofile", Soft=1024, Hard=4096)]),
+                ("Ulimits", [dict(Name="nofile", Soft=4096, Hard=65536)]),
+                ("Ulimits", [dict(Name="nofile", Soft=4096, Hard=4096)] * 2),
+            ):
+                with self.subTest(index=index, field=key, value=value):
+                    changed = deepcopy(self.containers)
+                    changed[index]["HostConfig"][key] = value
+                    self.command.return_value = output(changed)
+                    self.reject()
+            changed = deepcopy(self.containers)
+            del changed[index]["HostConfig"]["Memory"]
+            self.command.side_effect = [output(self.containers), output(changed)]
+            self.reject()
+            self.command.side_effect = None
+        self.containers[2]["HostConfig"]["NetworkMode"] = "bridge"
+        self.command.return_value = output(self.containers)
+        self.reject()
+
     def test_rpc_files_must_be_read_only_and_api_only(self):
         for index in (-1, -2):
             self.check_rpc_file(index)
 
     def check_rpc_file(self, index):
         for change in ("missing", "writable", "resolved_writable", "substituted", "exposed_to_watcher"):
-            api, watcher = deepcopy(self.containers)
+            api, watcher, db = deepcopy(self.containers)
             direct = api["HostConfig"]["Mounts"]
             resolved = api["Mounts"]
             if change == "missing":
@@ -130,14 +171,14 @@ class Isolation(unittest.TestCase):
             else:
                 watcher["HostConfig"]["Mounts"].append(direct[index])
                 watcher["Mounts"].append(resolved[index])
-            self.command.return_value = output([api, watcher])
+            self.command.return_value = output([api, watcher, db])
             self.reject()
 
     def test_reject_unsafe_containers(self):
         for key, value in (("Pid", 1), ("Pid", "101"), ("Name", "/other"), ("Id", "other"),
                            ("Running", False), ("User", "0:0"), ("Health", "unhealthy"), ("StartedAt", "")):
             with self.subTest(field=key):
-                self.command.return_value = output([dict(self.containers[0], **{key: value}), self.containers[1]])
+                self.command.return_value = output([dict(self.containers[0], **{key: value}), *self.containers[1:]])
                 self.reject()
         for key, value in (
             ("Privileged", True), ("CapAdd", ["SYS_ADMIN"]), ("CapDrop", []), ("GroupAdd", ["0"]),
@@ -225,6 +266,50 @@ class Isolation(unittest.TestCase):
             self.reject()
         self.command.side_effect = subprocess.TimeoutExpired("fixture-secret", 5)
         self.reject()
-        for new in (self.containers[:1], [dict(self.containers[0], Pid=105), self.containers[1]]):
+        for new in (self.containers[:1], [dict(self.containers[0], Pid=105), *self.containers[1:]]):
             self.command.side_effect = [output(self.containers), output(new)]
             self.reject()
+
+
+class DeploymentConfig(unittest.TestCase):
+    def test_external_images_and_provisioning_commands_are_pinned(self):
+        source = (ROOT / "Dockerfile").read_text()
+        runtime = (ROOT / "deploy/runtime/Dockerfile").read_text()
+        compose = (ROOT / "compose.yaml").read_text()
+        digest = r"@sha256:[0-9a-f]{64}$"
+        self.assertRegex(source.splitlines()[0], r"^# syntax=docker/dockerfile:1" + digest)
+        builder, debian = re.findall(r"^FROM (\S+)", source, re.M)
+        self.assertRegex(builder, r"^rust:1\.92-slim-bookworm" + digest)
+        self.assertRegex(debian, r"^debian:bookworm-slim" + digest)
+        self.assertEqual(re.findall(r"^FROM (\S+)", runtime, re.M), [debian, "scratch"])
+        postgres, = re.findall(r"^    image: (postgres:\S+)", compose, re.M)
+        self.assertRegex(postgres, r"^postgres:16-alpine" + digest)
+        manual = (ROOT / "deploy/README.md").read_text()
+        self.assertCountEqual(re.findall(r"^docker pull (\S+)", manual, re.M), [postgres, debian])
+
+    def test_rendered_local_and_production_limits_match_isolation_gate(self):
+        # Render only. The disposable HOME and unavailable socket exclude host secrets and daemons.
+        if shutil.which("docker-compose"):
+            command = ["docker-compose"]
+        elif sys.platform == "linux" and shutil.which("docker"):
+            command = ["docker", "compose"]
+        else:
+            self.skipTest("Compose CLI unavailable")
+        base = command + ["--env-file", "/dev/null", "-f", "compose.yaml", "--profile", "telegram"]
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(PATH=os.environ["PATH"], HOME=home, DOCKER_HOST="unix://" + home + "/absent.sock",
+                       WAILLET_IMAGE="waillet-runtime:fixture", WAILLET_SECRETS=home, WAILLET_KEY_PATH=home + "/key",
+                       WAILLET_KEY_UID="10001", WAILLET_KEY_NAME="VENICE_API_KEY_FILE", WAILLET_BOT_UID="10001")
+            for overlay in ([], ["-f", "compose.keychain.yaml"],
+                            ["-f", "compose.credential.yaml", "-f", "deploy/production.yaml"]):
+                with self.subTest(overlay=overlay):
+                    args = base + overlay + ["config", "--format", "json", "--no-env-resolution"]
+                    result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, check=True, timeout=10)
+                    services = json.loads(result.stdout)["services"]
+                    self.assertEqual(set(services), {"api", "db", "telegram"})
+                    for name, service in services.items():
+                        limits = service["ulimits"]["nofile"]
+                        host = dict(NanoCpus=int(float(service["cpus"]) * 1e9), Memory=int(service["mem_limit"]),
+                                    PidsLimit=service["pids_limit"],
+                                    Ulimits=[dict(Name="nofile", Soft=limits["soft"], Hard=limits["hard"])])
+                        isolation._limits(host, f"waillet-{name}-1")

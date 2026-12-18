@@ -1,7 +1,5 @@
+# Resource limits for all three services are inherited from compose.yaml.
 services:
-  db:
-    mem_limit: 260m
-    pids_limit: 128
   api:
     image: ${WAILLET_IMAGE:?Set release image}
     build: !reset null
@@ -13,12 +11,8 @@ services:
     secrets:
       - solana_rpc
       - avalanche_rpc
-    mem_limit: 240m
-    pids_limit: 96
   telegram:
     image: ${WAILLET_IMAGE:?Set release image}
-    mem_limit: 90m
-    pids_limit: 64
 networks:
   default:
     ipam:

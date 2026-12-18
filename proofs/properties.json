@@ -38,5 +38,9 @@
   "demo-rate": {
     "domain": "proofs/demo-rate.smt2",
     "violation": "proofs/demo-rate-violation.smt2"
+  },
+  "protected-budget": {
+    "domain": "proofs/protected-budget.smt2",
+    "violation": "proofs/protected-budget-violation.smt2"
   }
 }
