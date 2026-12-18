@@ -15,6 +15,7 @@ mod faq_limit;
 mod guard;
 mod legacy_chrome;
 mod lending_rates;
+mod local_action;
 mod market_facts;
 mod market_prices;
 mod model;
@@ -29,6 +30,7 @@ mod rpc_config;
 mod session;
 mod stakes;
 mod swap_intent;
+mod swap_plan;
 mod upstream;
 mod usage;
 mod welcome;
@@ -281,6 +283,7 @@ fn routes(s: App) -> Router {
         .route("/v1/login", post(login))
         .route("/v1/wallet", get(wallet))
         .route("/v1/prices", get(market_prices::public))
+        .route("/v1/metadata/coffer-sol-usdc.json", get(coffer_lp_metadata))
         .route("/v1/chat", post(chat))
         .route("/v1/coffer/faq", faq::endpoint(s.clone()))
         .route("/v1/reset", post(reset))
@@ -299,6 +302,14 @@ fn routes(s: App) -> Router {
             monitor::observe,
         ))
         .with_state(s)
+}
+
+// The factory requires a permanent metadata URI. This immutable document
+// contains text only and never dereferences a mint or a remote URL.
+async fn coffer_lp_metadata() -> Json<Value> {
+    Json(
+        json!({"name":"Coffer SOL-USDC 50/50","symbol":"cLP","description":"Liquidity provider token for a 50/50 Coffer SOL and USDC pool on Solana."}),
+    )
 }
 
 fn token_limit(value: Option<&str>) -> Result<u64> {

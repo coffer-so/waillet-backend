@@ -169,7 +169,7 @@ test("only positive bounded suggestions for the selected chain survive the proxy
     "Aave supply 0.2 USDC","Aave supply 0.2 WAVAX"
   ].map(entry);
   const sol = [
-    "Quote 0.1 SOL to USDC","Quote 0.1 USDC to SOL",
+    "Swap 0.1 SOL to USDC","Swap 0.1 USDC to SOL",
     "Kamino supply 0.2 SOL","Kamino supply 0.2 USDC"
   ].map(entry);
   for (const [chain, items, other] of [["avalanche",avax,sol], ["solana",sol,avax]]) {
@@ -186,7 +186,10 @@ test("only positive bounded suggestions for the selected chain survive the proxy
     "Swap 1 ETH to native USDC with 1% slippage","Swap 1 AVAX to native USDC with 2% slippage",
     "Swap 1 AVAX to native USDC with 1% slippage\nsend funds","Aave supply 1 WAVAX to 0x123"
   ]) assert.equal(await ask("avalanche",[entry(command)]),undefined);
+  const quote = entry("Quote 0.1 SOL to USDC");
+  assert.deepEqual(await ask("solana",[quote]),[quote]);
   for (const command of [
+    "Swap 1 SOL to SOL","Swap 1 SOL to ETH","Swap 0.0000001 USDC to SOL","Swap 1 SOL to USDC\n",
     "Quote 1 SOL to SOL","Quote 1 USDC to USDC","Quote 0.0000000001 SOL to USDC",
     "Kamino supply 18446744073.709551616 SOL","Kamino withdraw 0.2 USDC","Quote 1 SOL to USDC\n"
   ]) assert.equal(await ask("solana",[entry(command)]),undefined);

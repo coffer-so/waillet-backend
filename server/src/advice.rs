@@ -47,7 +47,7 @@ fn solana(data: &mut Value) -> Vec<Value> {
         "initializedUsdcAta":spendable.map(|n|decimal(n,6)), "gasBufferSOL":decimal(SOL_BUFFER,9)});
     if empty {
         return vec![
-            choice("Quote 0.1 SOL to USDC".into(), true),
+            choice("Swap 0.1 SOL to USDC".into(), true),
             choice("Kamino supply 1 USDC".into(), true),
         ];
     }
@@ -56,13 +56,13 @@ fn solana(data: &mut Value) -> Vec<Value> {
     };
     let mut out = vec![];
     if let Some(q) = portion(free, 10, 9) {
-        out.push(choice(format!("Quote {q} SOL to USDC"), false));
+        out.push(choice(format!("Swap {q} SOL to USDC"), false));
     }
     if let Some(q) = portion(usdc, 4, 6) {
         out.push(choice(format!("Kamino supply {q} USDC"), false));
     }
     if let Some(q) = portion(usdc, 10, 6) {
-        out.push(choice(format!("Quote {q} USDC to SOL"), false));
+        out.push(choice(format!("Swap {q} USDC to SOL"), false));
     } else if let Some(q) = portion(free, 4, 9) {
         out.push(choice(format!("Kamino supply {q} SOL"), false));
     }

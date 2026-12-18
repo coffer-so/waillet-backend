@@ -157,7 +157,7 @@ fn quote_request<'a>(words: &[&'a str]) -> Result<Quote<'a>> {
     })
 }
 
-fn human(n: u64, decimals: u8) -> String {
+pub(super) fn human(n: u64, decimals: u8) -> String {
     let digits = usize::from(decimals);
     let mut result = format!("{n:0width$}", width = digits + 1);
     if digits > 0 {
@@ -346,6 +346,9 @@ impl Services {
         let words: Vec<_> = text.split_whitespace().collect();
         let verb = words.first().ok_or(Failure::Invalid)?.to_ascii_lowercase();
         let second = words.get(1).unwrap_or(&"").to_ascii_lowercase();
+        if let Some(intent) = crate::local_action::parse(text, evm.is_some()) {
+            return Ok((intent.explanation(text), None, Some(intent.family)));
+        }
         if let Some(answer) = crate::lending_rates::answer(self, text, evm.is_some()).await {
             return Ok((answer, None, None));
         }
@@ -353,14 +356,6 @@ impl Services {
             return Ok((answer, None, None));
         }
         if evm.is_none() {
-            if crate::swap_intent::coffer_swap(text) {
-                let answer = if text.is_ascii() {
-                    "Review the Coffer swap in your wallet."
-                } else {
-                    "Проверьте обмен Coffer в кошельке."
-                };
-                return Ok((answer.into(), None, Some("coffer")));
-            }
             if let Some(answer) = crate::public_compute::answer(self, text).await {
                 return Ok((answer, None, None));
             }
@@ -508,21 +503,26 @@ impl Services {
                     return Ok((self.explain(text, history, fresh).await?, None, None));
                 }
                 return Ok((
-                    "Review the Coffer action and spending limits.".into(),
+                    match second.as_str() {
+                        "add" => "Use Coffer add 1 USDC to POOL_ADDRESS. Replace the amount and pool address.",
+                        "remove" => "Use Coffer remove 1 LP from POOL_ADDRESS. Replace the amount and pool address.",
+                        "create" => "Use Coffer create 1 SOL 50 USDC with your own amounts.",
+                        _ => "For a local swap, try Coffer swap 0.1 SOL to USDC.",
+                    }.into(),
                     None,
                     Some("coffer"),
                 ));
             }
             "jupiter" if second == "swap" => {
                 return Ok((
-                    "Review the route and minimum output in Jupiter.".into(),
+                    "For a local swap, try Jupiter swap 0.1 SOL to USDC.".into(),
                     None,
                     Some("jupiter"),
                 ))
             }
             "kamino" if matches!(second.as_str(), "supply" | "borrow" | "repay" | "withdraw") => {
                 return Ok((
-                    "Choose the market and review risk in Kamino. Nothing has been signed.".into(),
+                    format!("For the main market use Kamino {second} 1 USDC with your own amount of SOL or USDC."),
                     None,
                     Some("kamino"),
                 ))
@@ -536,6 +536,7 @@ impl Services {
             "pools" => "Use Pools <ticker or mint> to check for exact matches.".into(),
             "quote" | "swap" => match quote_request(&words) {
                 Ok(q) => self.quotes(q).await.0,
+                Err(_) if verb == "swap" => "Supported pair: SOL ↔ USDC. Try Swap 0.1 SOL to USDC.".into(),
                 Err(_) => "Try Quote 0.1 SOL to USDC. Quotes do not submit trades.".into(),
             },
             "balance" | "balances" if words.len() == 1 => self.balance_summary(owner).await?,

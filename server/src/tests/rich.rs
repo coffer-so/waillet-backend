@@ -305,13 +305,67 @@ fn deployment_flag_is_strict_and_test_limits_allow_two_people() {
     assert!(demo_limits(Some("1")).unwrap());
     assert!(demo_limits(Some("true")).is_err());
     let m = Memory::with_demo(true);
-    for i in 0..12 {
+    for i in 0..60 {
         let key = if i % 2 == 0 { "a" } else { "b" };
-        drop(m.reserve([192, 0, 2, 4].into(), Some(key)).unwrap());
+        drop(m.reserve_wallet([192, 0, 2, 4].into(), key, false).unwrap());
     }
+    assert_eq!(
+        Failure::Retry(2).into_response().headers()["Retry-After"],
+        "2"
+    );
     assert_eq!(
         Failure::Cooldown.into_response().headers()["Retry-After"],
         "10"
+    );
+}
+
+#[tokio::test]
+async fn demo_wallet_cooldown_survives_reset_device_and_chain_switch() {
+    let app = connect(
+        &std::env::var("CWALLET_TEST_DATABASE_URL").unwrap(),
+        services().await,
+    )
+    .await
+    .unwrap();
+    let r = routes(Arc::new(Api {
+        services: app.services.clone(),
+        memory: Memory::with_demo(true),
+        trusted_proxy: None,
+        store: Store {
+            pool: app.store.pool.clone(),
+            key: app.store.key.clone(),
+            demo: true,
+        },
+    }));
+    let mut logins = Vec::new();
+    for signer in [241, 241, 242] {
+        let body = proof(&r, signer, Uuid::new_v4()).await;
+        let (status, login) = call(&r, "POST", "/v1/login", body, "").await;
+        assert_eq!(status, 200);
+        logins.push(login);
+    }
+    let token = |index: usize| logins[index]["token"].as_str().unwrap();
+    assert_ne!(token(0), token(1));
+    let balance = |index: usize| json!({"session":logins[index]["session"],"message":"Balance"});
+    assert_eq!(
+        call(&r, "POST", "/v1/chat", balance(0), token(0)).await.0,
+        200
+    );
+    let (status, reset) = call(&r, "POST", "/v1/reset", json!({}), token(0)).await;
+    assert_eq!(status, 200);
+    let after_reset = json!({"session":reset["session"],"message":"Balance"});
+    assert_eq!(
+        call(&r, "POST", "/v1/chat", after_reset, token(0)).await.0,
+        429
+    );
+    let other_chain = json!({"session":logins[1]["session"],"message":"Balance","chain":"avalanche","evm_address":EVM});
+    assert_eq!(
+        call(&r, "POST", "/v1/chat", other_chain, token(1)).await.0,
+        429
+    );
+    assert_eq!(
+        call(&r, "POST", "/v1/chat", balance(2), token(2)).await.0,
+        200
     );
 }
 

@@ -107,6 +107,7 @@ Use `https://waillet-be.coffer.so` in production or `http://127.0.0.1:8787` for 
 | `GET /health` | None | None | `204`, empty |
 | `GET /ready` | None | None | `204`, empty |
 | `GET /v1/prices` | None | None | Fixed SOL, USDC and AVAX USD prices with nullable change24h. Unknown assets are omitted. No wallet address or mint list is accepted. |
+| `GET /v1/metadata/coffer-sol-usdc.json` | None | None | `200`, fixed text metadata for the 50/50 Coffer SOL-USDC LP token |
 | `POST /v1/coffer/faq` | None | One question | `200`, answer only |
 | `POST /v1/challenge` | None | Address and device | `200`, nonce |
 | `POST /v1/login` | None | Signed challenge | `200`, token, session and history |
@@ -135,6 +136,18 @@ GET /ready   → 503 Service Unavailable
 ```
 
 All three examples have an empty body. Health checks that the process answers. Readiness also requires a successful PostgreSQL query within two seconds. Neither checks model credentials, provider credit or chain RPC availability.
+
+### GET /v1/metadata/coffer-sol-usdc.json
+
+Use `https://waillet-be.coffer.so/v1/metadata/coffer-sol-usdc.json` as the public LP metadata URI for a 50/50 SOL-USDC pool on Solana. This endpoint returns the same JSON for every caller. It contains no image or external link and performs no mint lookup. The wallet must verify the pool and mint separately.
+
+```json
+{
+  "name": "Coffer SOL-USDC 50/50",
+  "symbol": "cLP",
+  "description": "Liquidity provider token for a 50/50 Coffer SOL and USDC pool on Solana."
+}
+```
 
 ## Public Coffer FAQ
 
@@ -313,7 +326,7 @@ Example Solana request and `200 OK` response for the balances above.
   "plan": null,
   "action": null,
   "suggestions": [
-    {"command":"Quote 0.124 SOL to USDC","demo":false},
+    {"command":"Swap 0.124 SOL to USDC","demo":false},
     {"command":"Kamino supply 0.31 SOL","demo":false}
   ]
 }
@@ -380,7 +393,7 @@ Branch on HTTP status first. Application errors carry a numeric `error` equal to
 
 ### Throttling
 
-With `WAILLET_DEMO_LIMITS=1`, one verified Solana address gets one chat turn every 10 seconds. In the default profile (`0`), each address gets at most two admitted chat turns in a rolling 60-second window. PostgreSQL serializes admission for that address across devices, JWTs, resets, networks, chains and restarts. A provider failure still consumes a turn. Invalid text and a stale session do not use this durable allowance. The clock comes from the database. In the default profile a third turn can enter when the older admission is at least 60 seconds old. The backend never receives the recovery phrase and cannot link different addresses derived from one phrase.
+With `WAILLET_DEMO_LIMITS=1`, one verified Solana address gets one chat turn every 2 seconds. In the default profile (`0`), each address gets at most two admitted chat turns in a rolling 60-second window. PostgreSQL serializes admission for that address across devices, JWTs, resets, networks, chains and restarts. A provider failure still consumes a turn. Invalid text and a stale session do not use this durable allowance. The clock comes from the database. In the default profile a third turn can enter when the older admission is at least 60 seconds old. The backend never receives the recovery phrase and cannot link different addresses derived from one phrase.
 
 The [FAQ limits](#faq-limits-and-failures) are separate. The following additional wallet limits apply per Rust process over rolling windows. Each row shares one pool across its listed endpoints.
 
@@ -390,12 +403,14 @@ The [FAQ limits](#faq-limits-and-failures) are separate. The following additiona
 | Login proof checks | 2 | 60 / — | 12 / — per network |
 | Invalid credentials and malformed proof fields | Separate | 120 / — | 30 / — per network |
 | Authenticated reset, wallet and wallet_open | 8 | 120 / — | 30 / — per network |
-| Guest subset of all chat turns | 1 | 15 / 750 | Same per-address limits as below |
-| Chat, including deterministic commands | 2 | 20 / 1,000 | 5 / 30 by default or 18 / 300 in demo mode, matching network **or** Solana address |
+| All chat turns, default (`0`) | 2 | 20 / 1,000 | 5 / 30 per matching network **or** Solana address |
+| Guest subset, default | 1 | 15 / 750 | Same as all default chat turns |
+| All chat turns, demo (`1`) | 4 | 80 / 4,000 | 60 / 1,200 per matching network **or** Solana address |
+| Guest subset, demo | 2 | 60 / 3,000 | Same as all demo chat turns |
 
 A network is one IPv4 address or one IPv6 /64. For chat, the server counts the union of matching wallet and same-tier network requests once each. The server verifies enrollment from the signed Solana subject on every valid turn. No client flag or EVM address can grant it. Multiple devices and chains can share limits. Only these additional counters reset on restart. Stale sessions and wallet cooldowns spend no chat quota. Local refusals roll back the durable wallet admission. For wallet requests, the supplied production proxy also limits each IP to 5 requests/second with a burst of 12 and 12 concurrent connections.
 
-A `wallet_open` event has a separate 10-second cooldown per address and chain per process. Wallet cooldown responses set `Retry-After: 10`. Other wallet throttles may set `Retry-After: 60`. A daily limit can last longer. Inference also uses a persistent service-wide token allowance per UTC day. Missing usage can keep a reservation until midnight UTC. Deterministic commands use request quota without consuming model tokens.
+A `wallet_open` event has a separate 10-second cooldown per address and chain per process with `Retry-After: 10`. A signer hitting the demo chat cooldown receives `Retry-After: 2`. Other wallet throttles may set `Retry-After: 60`. A daily limit can last longer. Inference also uses a persistent service-wide token allowance per UTC day. Missing usage can keep a reservation until midnight UTC. Deterministic commands use request quota without consuming model tokens.
 
 ## Privacy and retention
 
@@ -413,7 +428,8 @@ The server trims the message and matches command words case-insensitively. Prese
 | `Positions` | Concurrent Coffer, Kamino primary market and optional Vybe summaries |
 | `Kamino positions [market]` | Obligations for one market. The optional market must parse as a Solana public key. An invalid market returns HTTP 400. |
 | `Pools <ticker-or-mint>` | Up to three verified Coffer pool matches |
-| `Quote <amount> <input> to <output>` or `Swap <amount> <input> to <output>` | Side-by-side Coffer and Jupiter estimates. The join word can also be `for`, `in` or `->`. |
+| `Quote 0.1 SOL to USDC` | Read-only Coffer and Jupiter comparison. |
+| `Swap 0.1 SOL to USDC` or `Свапни половину SOL на USDC` | A `quotes` block for wallet review with UI v1. The wallet checks the price again locally. |
 
 Additional balance phrases are `what is my balance`, `show my balances`, `how much sol do i have` and `what do i own`. Position phrases are `show my positions`, `show positions`, `my positions`, `what are my defi positions`, `coffer positions` and `where am i providing liquidity`. Even `coffer positions` returns the combined summary. Pool prefixes are `show pools for`, `find pools for`, `show me pools for`, `coffer pools` and `which pools contain`, followed by a space and the search term. These phrases and prefixes tolerate trailing `?`, `.` and `!`. Use the exact command forms in the table for predictable routing.
 
@@ -437,6 +453,8 @@ The default Kamino market is `7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF`. A d
 4. Display name, TVL and address only when the returned address matches and `tokens[]` contains that exact mint. If none qualify, return `No verified pools for this mint.` This checks MCP response consistency. The backend does not independently verify pool state on chain.
 
 ### SOL and USDC quote comparison
+
+Send `uiVersion: 1` and preserve the original message in the wallet. Both `Quote` and `Swap` can return a [quotes block](docs/examples/quotes.json). An explicit `Quote` request is read-only. For a direct swap, check the selected account, pair and exact input against the original request, refresh the route and show the latest amounts and minimum received before local approval. For `Свапни половину SOL на USDC`, take half of the spendable balance after reserving 0.01 SOL for fees, rounded down to whole lamports. If the share cannot be calculated, the wallet may receive a `builder` to enter an amount. For empty `routes`, show a local price recheck only when the original request explicitly asked to swap. A quote never grants permission to sign or broadcast.
 
 Only SOL → USDC and USDC → SOL are accepted. SOL uses the wrapped SOL mint `So11111111111111111111111111111111111111112` with 9 decimals for quotes. USDC uses `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` with 6 decimals. Unsupported pairs or invalid syntax return usage help.
 
@@ -472,7 +490,7 @@ Solana JSON-RPC defaults to `https://api.mainnet-beta.solana.com` and can be ove
 | Solana | First two words `Kamino supply`, `Kamino borrow`, `Kamino repay`, `Kamino withdraw`, with the amountless exceptions below | `"kamino"` |
 | Avalanche | Validated Aave and Uniswap swap requests below. Wallet-only handoffs include `Uniswap swap 10 USDC to WAVAX`, `Uniswap LP`, `wrap`, `unwrap` and `send` | `"avalanche"` |
 
-The reverse swap to WAVAX requires exactly six words, a positive USDC amount, at most 27 integer digits without leading zeros and up to six decimal places. Only the extension constructs this route. Other wallet-only prefix matches do not validate trailing arguments. Even `Coffer create` alone yields a selector. A complete Solana `Swap` request uses quote parsing. Without an amount, `Kamino supply`, `Kamino supply SOL`, `Kamino supply USDC`, `Swap SOL to USDC`, `Swap AVAX to USDC` and `Aave supply USDC` route to the model on their respective networks for examples. The model cannot select an amount for a transaction. A prefixed `Coffer swap` or `Jupiter swap` hands off to the client. No selector carries program instructions, a route, pool parameters, risk calculations, approvals or calldata. Preserve the request locally and ask for missing details before constructing anything.
+The reverse swap to WAVAX requires exactly six words, a positive USDC amount, at most 27 integer digits without leading zeros and up to six decimal places. Only the extension constructs this route. Other wallet-only prefix matches do not validate trailing arguments. Even `Coffer create` alone yields a selector. A direct [Solana swap](#sol-and-usdc-quote-comparison) can return quotes in UI v1. A request without an amount can offer an editable suggestion. Only a user-approved amount can reach local signing. A prefixed `Coffer swap` or `Jupiter swap` hands off to the client. No selector carries program instructions, a route, pool parameters, risk calculations, approvals or calldata. Preserve the request locally and ask for missing details before constructing anything.
 
 Example Avalanche request
 

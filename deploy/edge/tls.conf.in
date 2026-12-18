@@ -81,7 +81,7 @@ server {
         root /var/www/waillet-acme;
         try_files $uri =404;
     }
-    location ~ ^/(health|ready|v1/wallet|v1/prices)$ {
+    location ~ ^/(health|ready|v1/wallet|v1/prices|v1/metadata/coffer-sol-usdc[.]json)$ {
         limit_except GET { deny all; }
         proxy_pass http://127.0.0.1:8787;
     }

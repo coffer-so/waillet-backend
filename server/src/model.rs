@@ -393,6 +393,19 @@ impl Services {
             .await
     }
 
+    pub(super) async fn choose_swap_step(&self, context: Value) -> Result<String> {
+        // A separate stateless classifier. Never include chat history, wallet
+        // addresses, provider output or a user-controlled tool description.
+        self.generate(
+            &History::new(),
+            context,
+            crate::swap_plan::GUIDE,
+            64,
+            self.meter.as_ref(),
+        )
+        .await
+    }
+
     pub(crate) async fn answer_faq(&self, context: Value) -> Result<String> {
         self.generate(
             &History::new(),

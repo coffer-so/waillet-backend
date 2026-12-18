@@ -16,6 +16,15 @@ const DAY: Duration = Duration::from_secs(86_400);
 const MINUTE: Duration = Duration::from_secs(60);
 type Calls = VecDeque<(Instant, IpAddr, Option<String>, bool)>;
 
+// Two demo users on one network can each send one turn every two seconds.
+// The persistent signer gate remains authoritative across processes.
+const DEMO_PER_MINUTE: usize = 80;
+const DEMO_PER_DAY: usize = 4_000;
+const DEMO_MATCH_MINUTE: usize = 60;
+const DEMO_MATCH_DAY: usize = 1_200;
+const DEMO_SLOTS: usize = 4;
+const DEMO_GUEST_SLOTS: usize = 2;
+
 fn network(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
@@ -104,18 +113,14 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    #[cfg(test)]
-    pub fn new() -> Self {
-        Self::with_demo(false)
-    }
     pub fn with_demo(demo: bool) -> Self {
         Self {
             demo,
             chat: Mutex::default(),
             reads: Mutex::default(),
             opened: Mutex::default(),
-            inference: Semaphore::new(2),
-            guest: Semaphore::new(1),
+            inference: Semaphore::new(if demo { DEMO_SLOTS } else { 2 }),
+            guest: Semaphore::new(if demo { DEMO_GUEST_SLOTS } else { 1 }),
             registrations: AuthWindow::default(),
             login_checks: AuthWindow::default(),
             rejected_auth: AuthWindow::default(),
@@ -157,8 +162,7 @@ impl Memory {
         Ok(permit)
     }
 
-    // Only the operator-enrolled, verified login can use the second slot
-    // and the last five minute / 250 daily turns. Unrelated IPs share this cap.
+    // Reserve half the slots and a quarter of both windows for enrolled signers.
     pub fn reserve_wallet(
         &self,
         ip: IpAddr,
@@ -200,7 +204,14 @@ impl Memory {
     ) -> Result<SemaphorePermit<'_>> {
         let chat = address.is_some();
         let (slots, requests, budget, burst, per_ip, window) = if chat && self.demo {
-            (&self.inference, &self.chat, 1000, 20, 18, DAY)
+            (
+                &self.inference,
+                &self.chat,
+                DEMO_PER_DAY,
+                DEMO_PER_MINUTE,
+                DEMO_MATCH_MINUTE,
+                DAY,
+            )
         } else if chat {
             (&self.inference, &self.chat, 1000, 20, 5, DAY)
         } else {
@@ -221,17 +232,24 @@ impl Memory {
             (*net == ip && *open == guest) || (chat && address == owner.as_deref())
         };
         if (guest
-            && (list.iter().filter(|row| row.3).count() >= 750
-                || minute.clone().filter(|row| row.3).count() >= 15))
+            && (list.iter().filter(|row| row.3).count() >= budget * 3 / 4
+                || minute.clone().filter(|row| row.3).count() >= burst * 3 / 4))
             || list.len() >= budget
             || minute.clone().count() >= burst
             || minute.filter(matching).count() >= per_ip
-            || (chat && list.iter().filter(matching).count() >= if self.demo { 300 } else { 30 })
+            || (chat
+                && list.iter().filter(matching).count()
+                    >= if self.demo { DEMO_MATCH_DAY } else { 30 })
         {
             return Err(Failure::Busy);
         }
         list.push_back((now, ip, address.map(str::to_owned), guest));
         Ok(slot)
+    }
+
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::with_demo(false)
     }
 }
 
@@ -245,7 +263,7 @@ mod tests {
 
     #[test]
     fn open_clients_cannot_spend_the_reserved_slots() {
-        let m = Memory::with_demo(true);
+        let m = Memory::new();
         let _first = m.reserve_wallet(peer(1), "first", false).unwrap();
         assert!(m.reserve_wallet(peer(2), "second", false).is_err());
         assert!(m.reserve_wallet(peer(3), "registered", true).is_ok());
@@ -263,6 +281,68 @@ mod tests {
             VecDeque::from(vec![(before, peer(2), Some("open".into()), true); 750]);
         assert!(m.reserve_wallet(peer(18), "another", false).is_err());
         assert!(m.reserve_wallet(peer(19), "registered", true).is_ok());
+    }
+
+    #[test]
+    fn demo_leaves_two_slots_and_a_quarter_of_both_windows_for_enrolled_wallets() {
+        let m = Memory::with_demo(true);
+        let first = m.reserve_wallet(peer(1), "one", false).unwrap();
+        let second = m.reserve_wallet(peer(1), "two", false).unwrap();
+        assert!(m.reserve_wallet(peer(2), "three", false).is_err());
+        let third = m.reserve_wallet(peer(1), "three", true).unwrap();
+        let fourth = m.reserve_wallet(peer(1), "four", true).unwrap();
+        assert!(m.reserve_wallet(peer(1), "five", true).is_err());
+        drop((first, second, third, fourth));
+        for i in 2..60 {
+            drop(
+                m.reserve_wallet(peer(1), &format!("guest-{i}"), false)
+                    .unwrap(),
+            );
+        }
+        assert!(m.reserve_wallet(peer(2), "another", false).is_err());
+        for i in 2..20 {
+            drop(
+                m.reserve_wallet(peer(1), &format!("registered-{i}"), true)
+                    .unwrap(),
+            );
+        }
+        assert!(m.reserve_wallet(peer(2), "overflow", true).is_err());
+        let before = Instant::now() - 2 * MINUTE;
+        *m.chat.lock().unwrap() =
+            VecDeque::from(vec![(before, peer(2), Some("guest".into()), true); 3000]);
+        assert!(m.reserve_wallet(peer(1), "one", false).is_err());
+        assert!(m.reserve_wallet(peer(1), "one", true).is_ok());
+        m.chat
+            .lock()
+            .unwrap()
+            .resize(4000, (before, peer(2), Some("member".into()), false));
+        assert!(m.reserve_wallet(peer(3), "other", true).is_err());
+    }
+
+    #[test]
+    fn demo_network_and_wallet_caps_do_not_affect_open_or_faq() {
+        let m = Memory::with_demo(true);
+        for i in 0..60 {
+            drop(
+                m.reserve_wallet(peer(1), &format!("member-{i}"), true)
+                    .unwrap(),
+            );
+        }
+        assert!(m.reserve_wallet(peer(1), "extra", true).is_err());
+        assert!(m.reserve_wallet(peer(2), "extra", true).is_ok());
+        let before = Instant::now() - 2 * MINUTE;
+        *m.chat.lock().unwrap() =
+            VecDeque::from(vec![(before, peer(1), Some("member".into()), false); 1200]);
+        assert!(m.reserve_wallet(peer(2), "member", true).is_err());
+        assert!(m.reserve_wallet(peer(1), "other", true).is_err());
+        assert!(m.reserve_wallet(peer(2), "other", true).is_ok());
+        assert!(m.reserve(peer(1), None).is_ok());
+        m.admit_open("member", false).unwrap();
+        assert!(matches!(
+            m.admit_open("member", false),
+            Err(Failure::Cooldown)
+        ));
+        assert_eq!(m.faq.available_permits(), 4);
     }
 
     #[test]

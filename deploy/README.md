@@ -4,7 +4,7 @@ Use a dedicated x86-64 Ubuntu 26.04 host with Docker Engine, Compose v2.40 or ne
 
 ## Presentation limits
 
-Set `WAILLET_DEMO_LIMITS=1` in the root-owned `/etc/waillet/.env` and recreate the API via the release procedure to allow one wallet chat turn every ten seconds. Restore `0` for two turns per rolling minute. Confirm the selected value on the running API. The [wallet limits](../SPEC.md#throttling) retain concurrency and per-day caps. The [public FAQ](../SPEC.md#faq-limits-and-failures) always uses its independent 5-second, 60/hour per-IP and 50/minute global limits.
+Set `WAILLET_DEMO_LIMITS=1` in the root-owned `/etc/waillet/.env` and recreate the API via the release procedure to allow one turn per verified signer every two seconds. Each API process admits up to four concurrent turns, 80 per minute and 4,000 per rolling day. Guests can use two slots, 60 turns per minute and 3,000 per rolling day within those totals. Restore `0` for two turns per rolling minute. Confirm the selected value on the running API. The [wallet limits](../SPEC.md#throttling) retain concurrency and per-day caps. The [public FAQ](../SPEC.md#faq-limits-and-failures) always uses its independent 5-second, 60/hour per-IP and 50/minute global limits.
 
 ## First install
 

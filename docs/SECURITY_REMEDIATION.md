@@ -9,12 +9,12 @@ The service accepts normal signed wallet logins without an invitation. A login p
 | Caller | Share of UTC daily token cap | Per-process chat capacity |
 |---|---|---|
 | Anonymous FAQ | At most 35% | Separate four-request pool and [public limits](../SPEC.md#faq-limits-and-failures) |
-| Unregistered signer | At most 40% | One concurrent turn, 15 per minute and 750 per rolling day across guest signers |
-| Enrolled signer | May use the last 25% and any other unused capacity | Can use both slots, within 20 per minute and 1,000 per rolling day across all signers |
+| Unregistered signer | At most 40% | All guest signers share 1 slot, 15 turns per minute and 750 per rolling day by default. Demo allows 2 slots, 60 per minute and 3,000 per rolling day. |
+| Enrolled signer | May use the last 25% and any other unused capacity | All signers share 2 slots, 20 turns per minute and 1,000 per rolling day by default. Demo allows 4 slots, 80 per minute and 4,000 per rolling day. |
 
 An open-tier reservation also has to fit below 75% of **all** measured usage plus outstanding reservations. PostgreSQL serializes these checks, including after process restarts. An abandoned or unmeasured call retains its reservation. An overrun is recorded at actual usage. The budget limits new admissions and cannot guarantee an external invoice. Configure a separate billing limit with the inference provider. At upgrade, existing usage remains in the aggregate and the two new tier columns start at zero. They count new admissions from deployment onward.
 
-Guest calls never occupy the last concurrent chat slot. Wallet cooldowns apply to the same Solana signer across devices, networks and resets. The additional rolling IP quota separates enrolled traffic from guest traffic, including on shared NATs. Authentication has its own limits. Stale sessions and invalid chat inputs cannot consume chat turns. An invalid FAQ request cannot consume valid FAQ capacity. Only valid requests can reach the model. The FAQ uses no enrollment, JWT or session.
+Guest calls can occupy at most half the concurrent wallet slots. The [wallet limits](../SPEC.md#throttling) apply to the same Solana signer across devices, JWTs, networks, chains and resets. PostgreSQL enforces two turns per rolling minute by default or a two-second cooldown with `WAILLET_DEMO_LIMITS=1`. The additional rolling IP quota separates enrolled traffic from guest traffic, including on shared NATs. Authentication has its own limits. Stale sessions and invalid chat inputs cannot consume chat turns. An invalid FAQ request cannot consume valid FAQ capacity. Only valid requests can reach the model. The FAQ uses no enrollment, JWT or session.
 
 Registration protects capacity once the wallet has authenticated. It does not guarantee availability of public challenge issuance, login, the network, the database, shared RPC providers or upstream credits during outages or denial of service. The Telegram bot remains read-only. Alerts are operational signals and cannot authorize account changes.
 

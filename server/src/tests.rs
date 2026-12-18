@@ -1822,9 +1822,9 @@ mod guardrails {
                 assert_eq!(
                     reply,
                     json!({"session":login["session"],"answer":text,"action":null,"plan":null,
-                     "suggestions":[{"command":"Quote 0.099 SOL to USDC","demo":false},
+                     "suggestions":[{"command":"Swap 0.099 SOL to USDC","demo":false},
                        {"command":"Kamino supply 0.25 USDC","demo":false},
-                       {"command":"Quote 0.1 USDC to SOL","demo":false}]})
+                       {"command":"Swap 0.1 USDC to SOL","demo":false}]})
                 );
                 assert_eq!(history["history"], json!([[question, text]]));
             } else {
@@ -1839,3 +1839,4 @@ mod guardrails {
 mod public_faq;
 
 mod rich;
+mod swap_agent;

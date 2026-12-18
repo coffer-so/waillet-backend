@@ -116,7 +116,7 @@ const ADMIT_DEMO: &str = "
     VALUES (sha256($1), clock_timestamp())
     ON CONFLICT (wallet_hash) DO UPDATE
     SET previous_at = a.latest_at, latest_at = clock_timestamp()
-    WHERE a.latest_at <= clock_timestamp() - interval '10 seconds'";
+    WHERE a.latest_at <= clock_timestamp() - interval '2 seconds'";
 
 impl Store {
     pub async fn prune(&self) -> Result<()> {
@@ -177,7 +177,7 @@ impl Store {
             .await?;
         if result.rows_affected() != 1 {
             return Err(if self.demo {
-                Failure::Cooldown
+                Failure::Retry(2)
             } else {
                 Failure::Busy
             });
@@ -339,9 +339,9 @@ mod tests {
         client.admit_chat(&owner).await.unwrap();
         assert!(matches!(
             client.admit_chat(&owner).await,
-            Err(Failure::Cooldown)
+            Err(Failure::Retry(2))
         ));
-        sqlx::query("UPDATE chat_admissions SET latest_at=now()-interval '10 seconds' WHERE wallet_hash=sha256($1)")
+        sqlx::query("UPDATE chat_admissions SET latest_at=now()-interval '2 seconds' WHERE wallet_hash=sha256($1)")
             .bind(owner.as_bytes()).execute(&client.pool).await.unwrap();
         client.admit_chat(&owner).await.unwrap();
         client.demo = false;
@@ -349,6 +349,55 @@ mod tests {
             client.admit_chat(&owner).await,
             Err(Failure::Busy)
         ));
+    }
+
+    #[tokio::test]
+    async fn demo_serializes_same_signer_across_instances_and_preserves_failed_admissions() {
+        let mut a = store().await;
+        let mut b = store().await;
+        a.demo = true;
+        b.demo = true;
+        let owner = wallet();
+        // A denied in-memory admission drops this transaction before any provider call.
+        a.begin_chat(&owner)
+            .await
+            .unwrap()
+            .rollback()
+            .await
+            .unwrap();
+        let (one, two) = tokio::join!(a.admit_chat(&owner), b.admit_chat(&owner));
+        assert!(matches!(
+            (one, two),
+            (Ok(()), Err(Failure::Retry(2))) | (Err(Failure::Retry(2)), Ok(()))
+        ));
+        b.admit_chat(&wallet()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn demo_accepts_at_two_seconds_exactly_and_rejections_never_extend_the_window() {
+        let client = store().await;
+        let owner = wallet();
+        let sql = ADMIT_DEMO.replace(
+            "clock_timestamp()",
+            "(timestamptz '2020-01-01 12:00:59+00' + $2::bigint * interval '1 microsecond')",
+        );
+        for (micros, accepted) in [
+            (0_i64, true),
+            (0, false),
+            (1_999_999, false),
+            (2_000_000, true),
+            (2_000_001, false),
+            (3_999_999, false),
+            (4_000_000, true),
+        ] {
+            let result = sqlx::query(&sql)
+                .bind(owner.as_bytes())
+                .bind(micros)
+                .execute(&client.pool)
+                .await
+                .unwrap();
+            assert_eq!(result.rows_affected() == 1, accepted, "{micros}");
+        }
     }
 
     #[tokio::test]

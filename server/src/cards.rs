@@ -40,8 +40,17 @@ fn builder(family: &str, operation: &str) -> Value {
 }
 
 fn handoff(family: &str, text: &str) -> Option<Value> {
-    if family == "coffer" && crate::swap_intent::coffer_swap(text) {
-        return Some(builder("coffer", "swap"));
+    if let Some(intent) = crate::local_action::parse(text, family == "avalanche") {
+        return (family == intent.family).then(|| builder(family, intent.operation));
+    }
+    // A partial deposit can offer a form for entering the pool, never
+    // a reviewable transaction. The wallet verifies the full command again.
+    let words: Vec<_> = text.split_whitespace().collect();
+    let partial_add = family == "coffer"
+        && matches!(words.as_slice(), [name,op,amount,token] if name.eq_ignore_ascii_case("coffer")
+        && op.eq_ignore_ascii_case("add") && amount.bytes().all(|c|c.is_ascii_digit()||c==b'.') && matches!(token.to_ascii_uppercase().as_str(),"SOL"|"WSOL"|"USDC"));
+    if family != "avalanche" && words.len() != 2 && !partial_add {
+        return None;
     }
     if family == "avalanche" {
         let op = crate::avalanche::wallet_operation(text)?;
@@ -158,6 +167,18 @@ impl Services {
             dashboard = true;
             show_choices = true;
             title.to_owned()
+        } else if let Some((answer, block)) = self.swap_turn(text, evm, fresh).await {
+            if let Some(block) = block {
+                if block["type"] == "builder" {
+                    action = Some(if block["family"] == "coffer" {
+                        "coffer"
+                    } else {
+                        "jupiter"
+                    });
+                }
+                blocks.push(block);
+            }
+            answer
         } else if let Some((answer, quote)) = self.quote_card(text, evm).await {
             blocks.push(quote);
             answer

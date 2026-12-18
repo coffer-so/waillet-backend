@@ -51,7 +51,7 @@ async function page({signer = true, valid = true} = {}) {
   });
   await flush();
   const chain = get("#chain");
-  assert.match(prompts[2].textContent,/Coffer/);
+  assert.equal(prompts[2].textContent,"Swap 0.1 SOL to USDC");
   chain.value = "avalanche";
   chain.onchange();
   assert.equal(prompts[2].textContent, "Demo · " + sample);
@@ -183,13 +183,17 @@ test("late, malformed and cross-chain suggestions are ignored", async () => {
   assert.equal(ui.choices().length,0);
   ui.get("#chain").value = "solana";
   ui.get("#chain").onchange();
-  for (const options of [null,undefined,{},[option,null,{command:"Quote 0.1 SOL to USDC",demo:"true"}]]) {
+  for (const options of [null,undefined,{},[option,null,{command:"Swap 0.1 SOL to USDC",demo:"true"}]]) {
     await ui.send(null,"Balance",options);
     assert.equal(ui.choices().length,0);
   }
-  await ui.send(null,"Balance",[{command:"Quote 0.1 SOL to USDC",demo:false}]);
-  ui.choices()[0].onclick();
-  assert.equal(ui.get("#message").value,"Quote 0.1 SOL to USDC");
+  for (const command of ["Swap 0.1 SOL to USDC","Quote 0.1 SOL to USDC"]) {
+    await ui.send(null,"Balance",[{command,demo:false}]);
+    const calls = ui.calls.length;
+    ui.choices()[0].onclick();
+    assert.equal(ui.get("#message").value,command);
+    assert.equal(ui.calls.length,calls);
+  }
 });
 
 test("both disposable wallets warn against funding independently of model text", async () => {

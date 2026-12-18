@@ -11,7 +11,7 @@ function safeSuggestions(items, network) {
     const match = avalanche
       ? /^Swap ([\d.]+) (W?AVAX) to native USDC with 1% slippage$/.exec(command)
         ?? /^Aave supply ([\d.]+) (WAVAX|USDC)$/.exec(command)
-      : /^Quote ([\d.]+) (SOL|USDC) to (SOL|USDC)$/.exec(command)
+      : /^(?:Swap|Quote) ([\d.]+) (SOL|USDC) to (SOL|USDC)$/.exec(command)
         ?? /^Kamino supply ([\d.]+) (SOL|USDC)$/.exec(command);
     if (!match || match[2] === match[3] || !/^(?:0|[1-9]\d{0,38})(?:\.\d{1,18})?$/.test(match[1])) continue;
     const decimals = match[2] === "USDC" ? 6 : match[2] === "SOL" ? 9 : 18;
@@ -298,7 +298,7 @@ chain.onchange = () => {
   evm.hidden = !avalanche;
   $("#addressHint").hidden = false;
   if (avalanche && !evm.value.trim()) evm.value = demoAddress;
-  prompts[2].textContent = avalanche ? "Demo · " + swapExample : "What is a Coffer pool?";
+  prompts[2].textContent = avalanche ? "Demo · " + swapExample : "Swap 0.1 SOL to USDC";
   evm.oninput();
   if (!avalanche) $("#addressHint").textContent = "Temporary Solana wallet. Never fund it. Keys are discarded.";
 };

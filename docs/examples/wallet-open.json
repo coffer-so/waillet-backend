@@ -5,7 +5,7 @@
   "action": null,
   "suggestions": [
     {
-      "command": "Quote 0.1 SOL to USDC",
+      "command": "Swap 0.1 SOL to USDC",
       "demo": false
     },
     {
@@ -13,7 +13,7 @@
       "demo": false
     },
     {
-      "command": "Quote 0.2 USDC to SOL",
+      "command": "Swap 0.2 USDC to SOL",
       "demo": false
     }
   ],

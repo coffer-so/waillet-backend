@@ -30,10 +30,20 @@ class Contract(unittest.TestCase):
         faq = (ROOT / "server/src/faq.rs").read_text()
         self.assertRegex(faq, r"post\(ask\)\s*\.options\(")
         documented = set(re.findall(r"^\| `(GET|POST) (/\S+?)` \|", DOC, re.M))
-        self.assertEqual(len(routes), 9)
+        self.assertIn(("GET", "/v1/metadata/coffer-sol-usdc.json"), routes)
+        self.assertEqual(len(routes), 10)
         self.assertEqual(routes, documented)
         self.assertTrue(all(isinstance(item, dict) for item in EXAMPLES))
         self.assertGreaterEqual(len(EXAMPLES), 17)
+
+    def test_lp_metadata_fixture(self):
+        metadata = next(obj for obj in EXAMPLES if obj.get("symbol") == "cLP")
+        self.assertEqual(set(metadata), {"name", "symbol", "description"})
+        self.assertEqual(metadata["name"], "Coffer SOL-USDC 50/50")
+        for value in metadata.values():
+            self.assertIsInstance(value, str)
+            self.assertTrue(value.strip())
+            self.assertNotIn("://", value)
 
     def test_signin_fixture(self):
         login = next(obj for obj in EXAMPLES if "signature" in obj)
