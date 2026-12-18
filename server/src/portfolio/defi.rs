@@ -7,6 +7,30 @@ use solana_pubkey::Pubkey;
 use std::{future::Future, time::Duration};
 use tokio::time::timeout;
 
+const NORMAL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scan {
+    Standard,
+    Portfolio,
+}
+
+impl Scan {
+    pub(crate) fn for_chat(text: &str) -> Self {
+        match position_query(text) {
+            Some((focus, _)) if focus.is_empty() || focus.contains(&"meteora") => Self::Portfolio,
+            _ => Self::Standard,
+        }
+    }
+
+    fn meteora_budget(self) -> Duration {
+        match self {
+            Self::Portfolio => Duration::from_millis(7500),
+            Self::Standard => NORMAL,
+        }
+    }
+}
+
 const SOURCES: [(&str, &str); 7] = [
     ("kamino", "Kamino Lend"),
     ("vaults", "Kamino Earn"),
@@ -31,7 +55,15 @@ fn nft_mints(assets: &[Asset]) -> (Vec<Pubkey>, bool) {
 }
 
 async fn read(future: impl Future<Output = Result<Value>>, partial: bool) -> Value {
-    match timeout(Duration::from_secs(5), future).await {
+    read_for(future, partial, NORMAL).await
+}
+
+async fn read_for(
+    future: impl Future<Output = Result<Value>>,
+    partial: bool,
+    budget: Duration,
+) -> Value {
+    match timeout(budget, future).await {
         Ok(Ok(mut data)) => {
             if partial || data["scopeMarket"].is_string() {
                 data["partial"] = json!(true);
@@ -85,6 +117,7 @@ async fn lending(s: &Services, owner: &Pubkey, index: Option<&Value>) -> Result<
 pub(super) async fn enrich(
     s: &Services,
     owner: &Pubkey,
+    scan: Scan,
     assets: Option<&[Asset]>,
     wallet: Option<&Value>,
     index: Option<&Value>,
@@ -101,13 +134,20 @@ pub(super) async fn enrich(
     if let Some(assets) = assets {
         // Only assets produced by the genesis/owner-checked, untruncated RPC scan.
         let (mints, limited) = nft_mints(assets);
-        let (loans, vaults, lp, whirl, met, ray, farms) = upstream::protocols(async {
+        // GetBlock can spend nearly five seconds just filtering DLMM positions.
+        // Admit this scan early without increasing the budget for action turns.
+        let budget = scan.meteora_budget();
+        let (loans, met, lp, vaults, whirl, ray, farms) = upstream::protocols(async {
             tokio::join!(
                 Box::pin(read(lending(s, owner, index), false)),
-                Box::pin(read(kvault::load(s, owner, assets), false)),
+                Box::pin(read_for(
+                    meteora::load(s, owner, &mints, budget),
+                    limited,
+                    budget
+                )),
                 Box::pin(read(coffer_lp::load(s, owner, assets, wallet), false)),
+                Box::pin(read(kvault::load(s, owner, assets), false)),
                 Box::pin(read(orca::load(s, &mints), limited)),
-                Box::pin(read(meteora::load(s, owner, &mints), limited)),
                 Box::pin(read(raydium::load(s, &mints), limited)),
                 Box::pin(read(earn_farms::load(s, owner), false))
             )
@@ -369,6 +409,11 @@ pub(crate) fn answer(text: &str, fresh: &Value) -> Option<String> {
     if fresh["network"] != "solana" || !fresh["defi"].is_object() {
         return None;
     }
+    let (selected, ru) = position_query(text)?;
+    Some(report(&fresh["defi"], &selected, ru, 2000))
+}
+
+fn position_query(text: &str) -> Option<(Vec<&'static str>, bool)> {
     let query = text.trim_end_matches(['?', '.', '!']).to_lowercase();
     let selected = focus(&query);
     let general = matches!(
@@ -462,13 +507,33 @@ pub(crate) fn answer(text: &str, fresh: &Value) -> Option<String> {
         return None;
     }
     let ru = query.chars().any(|c| matches!(c, 'А'..='я' | 'ё' | 'Ё'));
-    Some(report(&fresh["defi"], &selected, ru, 2000))
+    Some((selected, ru))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Failure;
+
+    #[test]
+    fn additional_time_is_only_for_views_including_meteora() {
+        for text in ["Мои позиции", "позиции в Метеоре", "Meteora positions"]
+        {
+            assert_eq!(
+                Scan::for_chat(text).meteora_budget(),
+                Duration::from_millis(7500)
+            );
+        }
+        for text in [
+            "Kamino positions",
+            "swap 1 SOL to USDC",
+            "отправь 1 сол",
+            "делай",
+            "what is Meteora?",
+        ] {
+            assert_eq!(Scan::for_chat(text).meteora_budget(), NORMAL);
+        }
+    }
 
     fn examples() -> Value {
         let sol = "So11111111111111111111111111111111111111112";

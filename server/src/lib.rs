@@ -225,7 +225,9 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question, chrome: bo
     let owner = address(&c.sub)?;
     let mut services = s.services.clone();
     services.meter = services.meter.as_ref().map(|m| m.for_wallet(enrolled));
-    let mut fresh = services.snapshot_for_turn(&owner, evm, rich).await;
+    let mut fresh = services
+        .snapshot_for_turn(&owner, evm, rich, portfolio::defi::Scan::for_chat(text))
+        .await;
     let cards::Turn {
         answer,
         plan,

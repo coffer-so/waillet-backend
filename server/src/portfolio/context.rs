@@ -1,5 +1,5 @@
 //! Wallet-scoped evidence for explanations. Keep upstream prose out of model requests.
-use super::PRIMARY;
+use super::{defi::Scan, PRIMARY};
 use crate::{
     agent::{overview, USDC},
     chain::{combine, Asset, MAINNET, SPL, TOKEN_2022},
@@ -140,14 +140,14 @@ impl Services {
 
     #[cfg(test)]
     pub(crate) async fn sol_context(&self, owner: &Pubkey) -> Value {
-        self.collect_wallet(owner, false, false).await
+        self.collect_wallet(owner, false, None).await
     }
 
-    pub(crate) async fn sol_snapshot(&self, owner: &Pubkey, rich: bool) -> Value {
-        self.collect_wallet(owner, rich, true).await
+    pub(crate) async fn sol_snapshot(&self, owner: &Pubkey, rich: bool, scan: Scan) -> Value {
+        self.collect_wallet(owner, rich, Some(scan)).await
     }
 
-    async fn collect_wallet(&self, owner: &Pubkey, rich: bool, protocols: bool) -> Value {
+    async fn collect_wallet(&self, owner: &Pubkey, rich: bool, protocols: Option<Scan>) -> Value {
         let key = owner.to_string();
         let kamino = async {
             let req = self.http.get(format!(
@@ -184,11 +184,12 @@ impl Services {
             "cofferPositions":usable("mcp",wallet.as_ref().map_err(|_| Failure::Provider).and_then(|v| positions(&key,v))),
             "kamino":usable("kamino",market.as_ref().map_err(|_| Failure::Provider).and_then(|v| obligations(&key,v)))
         });
-        if protocols {
+        if let Some(scan) = protocols {
             let rows = assets.as_ref().map(|(r, _)| r.as_slice());
             super::defi::enrich(
                 self,
                 owner,
+                scan,
                 rows,
                 wallet
                     .as_ref()

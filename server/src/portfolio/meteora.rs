@@ -13,6 +13,8 @@ use num_bigint::BigUint;
 use serde_json::{json, Value};
 use solana_pubkey::{pubkey, Pubkey};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
 
 const DLMM: Pubkey = pubkey!("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo");
 const DAMM: Pubkey = pubkey!("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
@@ -340,7 +342,15 @@ async fn fetch(s: &Services, keys: BTreeSet<Pubkey>, slot: &mut u64) -> Result<A
     Ok(keys.into_iter().zip(values.iter().cloned()).collect())
 }
 
-pub(crate) async fn load(s: &Services, owner: &Pubkey, mints: &[Pubkey]) -> Result<Value> {
+pub(crate) async fn load(
+    s: &Services,
+    owner: &Pubkey,
+    mints: &[Pubkey],
+    budget: Duration,
+) -> Result<Value> {
+    // Both pricing reads share what remains after discovery. Preserve verified
+    // position identities even if the pool or the mint RPC stalls.
+    let deadline = Instant::now() + budget.saturating_sub(Duration::from_millis(150));
     let (positions, mut partial, mut slot) = positions(s, owner, mints).await?;
     let mut keys = positions.iter().map(|p| p.pool).collect::<BTreeSet<_>>();
     for p in &positions {
@@ -353,13 +363,21 @@ pub(crate) async fn load(s: &Services, owner: &Pubkey, mints: &[Pubkey]) -> Resu
             }
         }
     }
-    let pools = fetch(s, keys, &mut slot).await.unwrap_or_default();
+    let pools = timeout_at(deadline, fetch(s, keys, &mut slot))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     let holdings = positions
         .iter()
         .map(|p| holding(p, &pools))
         .collect::<Vec<_>>();
     let mint_keys = holdings.iter().flatten().flat_map(|h| h.mints).collect();
-    let tokens = fetch(s, mint_keys, &mut slot).await.unwrap_or_default();
+    let tokens = timeout_at(deadline, fetch(s, mint_keys, &mut slot))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     let mut rows = Vec::new();
     for (p, h) in positions.into_iter().zip(holdings) {
         let mint = |i: usize| h.as_ref().map(|v| v.mints[i].to_string());
@@ -596,14 +614,52 @@ mod tests {
         s.rpc_url = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new().route("/", post(rpc));
         let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let empty = load(&s, &OWNER, &[]).await.unwrap();
+        let empty = load(&s, &OWNER, &[], Duration::from_secs(5)).await.unwrap();
         assert_eq!(empty, json!({"count":0,"rows":[],"partial":false}));
-        let v = load(&s, &OWNER, &[NFT]).await.unwrap();
+        let v = load(&s, &OWNER, &[NFT], Duration::from_secs(5))
+            .await
+            .unwrap();
         assert_eq!(v["count"], 1);
         assert_eq!(v["partial"], true);
         assert_eq!(v["rows"][0]["amountA"], "10");
         assert_eq!(v["rows"][0]["amountB"], "1.67");
         assert_eq!(v["rows"][0]["product"], "DAMM v2");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_pool_rpc_keeps_verified_positions_without_inventing_amounts() {
+        let rpc = |Json(req): Json<Value>| async move {
+            if !req.is_array() {
+                std::future::pending::<()>().await;
+            }
+            Json(json!([
+                {"jsonrpc":"2.0","id":1,"result":{"context":{"slot":9},"value":[]}},
+                {"jsonrpc":"2.0","id":2,"result":{"context":{"slot":9},"value":[da_row()]}}
+            ]))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut s = Services::production(
+            Profile::configured("provider='ollama'\nmodel='test'", |_| None).unwrap(),
+        );
+        s.rpc_url = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().route("/", post(rpc));
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            load(&s, &OWNER, &[NFT], Duration::from_millis(200)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["partial"], true);
+        assert_eq!(
+            result["rows"][0]["position"],
+            nft_position(&NFT).to_string()
+        );
+        assert!(result["rows"][0]["amountA"].is_null());
+        assert!(result["rows"][0]["amountB"].is_null());
         task.abort();
     }
 }

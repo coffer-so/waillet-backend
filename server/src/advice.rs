@@ -1,6 +1,6 @@
 //! Only typed wallet evidence can produce a suggested amount. Suggestions have no
 //! execution capability and never re-enter the command parser on their own.
-use crate::{agent::USDC, avalanche::decimal, upstream, Services};
+use crate::{agent::USDC, avalanche::decimal, portfolio::defi::Scan, upstream, Services};
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
 use std::time::Duration;
@@ -128,7 +128,8 @@ fn avalanche(data: &mut Value) -> Vec<Value> {
 impl Services {
     #[cfg(test)]
     pub(crate) async fn fresh(&self, owner: &Pubkey, evm: Option<&str>) -> Value {
-        self.snapshot_for_turn(owner, evm, false).await
+        self.snapshot_for_turn(owner, evm, false, Scan::Standard)
+            .await
     }
 
     pub(crate) async fn snapshot_for_turn(
@@ -136,6 +137,7 @@ impl Services {
         owner: &Pubkey,
         evm: Option<&str>,
         rich: bool,
+        scan: Scan,
     ) -> Value {
         upstream::refresh(async {
             let (mut data, suggestions) = if let Some(address) = evm {
@@ -157,7 +159,7 @@ impl Services {
                 let suggestions = avalanche(&mut data);
                 (data, suggestions)
             } else {
-                let mut data = self.sol_snapshot(owner, rich).await;
+                let mut data = self.sol_snapshot(owner, rich, scan).await;
                 data["network"] = json!("solana");
                 data["address"] = json!(owner.to_string());
                 let suggestions = solana(&mut data);

@@ -435,7 +435,7 @@ Additional balance phrases are `what is my balance`, `show my balances`, `how mu
 
 ### Portfolio sources
 
-Authenticated Solana chat and wallet open refresh the active wallet. The server verifies mainnet and wallet ownership before using token accounts for discovery. The read-only scan has a separate cap of 20 HTTP calls, at most three in flight per scan, five seconds per adapter including queuing and a shared 25-second turn deadline. RPC scans can be unavailable or truncated. The assistant distinguishes no position, partial coverage and unavailable evidence. A reported balance is a snapshot, not an instruction or a guarantee of liquidity.
+Authenticated Solana chat and wallet open refresh the active wallet. The server verifies mainnet and wallet ownership before using token accounts for discovery. The read-only scan allows up to 20 HTTP calls with at most three in flight and shares the 25-second turn deadline. Each adapter has five seconds including queue time. On wallet open, general position queries and explicit Meteora position queries, the Meteora adapter gets 7.5 seconds to find LP accounts and read their underlying assets. If an amount lookup times out, the response keeps verified positions and marks the amounts unavailable. The assistant distinguishes no position, partial coverage and unavailable evidence. Reported balances are snapshots and do not authorize any action.
 
 | Adapter | Scope and evidence |
 | --- | --- |

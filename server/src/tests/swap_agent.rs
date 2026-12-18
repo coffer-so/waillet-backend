@@ -4,7 +4,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 async fn turn(s: &Services, text: &str, balances: Option<Value>) -> cards::Turn {
     let owner = public(1);
     let result = upstream::bounded(async {
-        let mut fresh = s.snapshot_for_turn(&owner, None, true).await;
+        let mut fresh = s
+            .snapshot_for_turn(&owner, None, true, portfolio::defi::Scan::for_chat(text))
+            .await;
         let details = fresh
             .as_object_mut()
             .unwrap()

@@ -4,7 +4,9 @@ const BENEFICIARY: &str = "0x2222222222222222222222222222222222222222";
 async fn turn(s: &Services, text: &str, evm: Option<&str>) -> cards::Turn {
     let owner = public(1);
     upstream::bounded(async {
-        let mut fresh = s.snapshot_for_turn(&owner, evm, true).await;
+        let mut fresh = s
+            .snapshot_for_turn(&owner, evm, true, portfolio::defi::Scan::for_chat(text))
+            .await;
         let details = fresh
             .as_object_mut()
             .unwrap()

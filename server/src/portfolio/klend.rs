@@ -413,6 +413,37 @@ fn primary_keys(owner: &Pubkey, market: Pubkey, index: &Value) -> Result<BTreeMa
     Ok(keys)
 }
 
+fn add_discovered(
+    keys: &mut BTreeMap<Pubkey, Pubkey>,
+    owner: &Pubkey,
+    markets: &Value,
+    seeds: &Value,
+) {
+    // At Solana's batch limit still correct stale REST labels for keys we
+    // already hold. Both discovery inputs have their own bounded work limit.
+    let mut record = |pda, market| {
+        if keys.len() < 100 || keys.contains_key(&pda) {
+            keys.insert(pda, market);
+        }
+    };
+    for row in markets.as_array().into_iter().flatten().take(256) {
+        if row
+            .get("programId")
+            .is_some_and(|p| p != PROGRAM.to_string().as_str())
+        {
+            continue;
+        }
+        if let Some(m) = row["lendingMarket"].as_str().and_then(|v| key(v).ok()) {
+            record(vanilla(owner, &m), m);
+        }
+    }
+    for row in seeds.as_array().into_iter().flatten().take(256) {
+        if let Some((pda, m)) = leveraged(owner, row) {
+            record(pda, m);
+        }
+    }
+}
+
 // Keep independent discovery usable when the primary REST index is malformed.
 // Drop the entire invalid index. All candidates still require RPC verification.
 async fn load_index(
@@ -429,30 +460,7 @@ async fn load_index(
     };
     keys.insert(vanilla(owner, &market), market);
     if let Some((markets, seeds)) = discovery {
-        // Keep the batched account read inside Solana's 100-address limit.
-        // Cover ordinary deposits before using remaining capacity on indexed loans.
-        for row in markets.as_array().into_iter().flatten().take(256) {
-            if keys.len() >= 100 {
-                break;
-            }
-            if row
-                .get("programId")
-                .is_some_and(|p| p != PROGRAM.to_string().as_str())
-            {
-                continue;
-            }
-            if let Some(m) = row["lendingMarket"].as_str().and_then(|v| key(v).ok()) {
-                keys.entry(vanilla(owner, &m)).or_insert(m);
-            }
-        }
-        for row in seeds.as_array().into_iter().flatten().take(256) {
-            if keys.len() >= 100 {
-                break;
-            }
-            if let Some((pda, m)) = leveraged(owner, row) {
-                keys.entry(pda).or_insert(m);
-            }
-        }
+        add_discovered(&mut keys, owner, markets, seeds);
     }
     let primary_only = keys.values().all(|m| *m == market);
     let addresses = keys.keys().map(ToString::to_string).collect::<Vec<_>>();
@@ -734,6 +742,22 @@ mod tests {
         assert!(leveraged(&owner, &row).is_none());
     }
 
+    #[test]
+    fn full_batch_allows_market_corrections_but_no_extra_address() {
+        let market = Pubkey::new_from_array([44; 32]);
+        let secondary = vanilla(&USER, &market);
+        let mut keys = (1..=99)
+            .map(|id| (Pubkey::new_from_array([id; 32]), MARKET))
+            .collect::<BTreeMap<_, _>>();
+        keys.insert(secondary, MARKET);
+        let markets =
+            json!([{"lendingMarket":POOL.to_string()}, {"lendingMarket":market.to_string()}]);
+        add_discovered(&mut keys, &USER, &markets, &Value::Null);
+        assert_eq!(keys.len(), 100);
+        assert_eq!(keys[&secondary], market);
+        assert!(!keys.contains_key(&vanilla(&USER, &POOL)));
+    }
+
     #[tokio::test]
     async fn discovery_includes_nonprimary_and_leverage_and_checks_market() {
         let market = Pubkey::new_from_array([44; 32]);
@@ -754,6 +778,8 @@ mod tests {
         let markets =
             json!([{"lendingMarket":market.to_string()},{"lendingMarket":market.to_string()}]);
         let seeds = json!([seed,seed,{"obligation":POOL.to_string()}]);
+        let stale = json!([{"owner":USER.to_string(), "lendingMarket":MARKET.to_string(),
+            "obligationAddress":secondary}]);
         let rpc = move |Json(req): Json<Value>| {
             let secondary = secondary.clone();
             async move {
@@ -807,6 +833,8 @@ mod tests {
         assert_eq!(result["rows"][0]["market"], market.to_string());
         assert!(result["scopeMarket"].is_null());
         assert_eq!(result["rows"][0]["amount"], "3");
+        let recovered = load_discovered(&s, &USER, Some(&stale)).await.unwrap();
+        assert_eq!(recovered, result);
     }
 
     #[tokio::test]

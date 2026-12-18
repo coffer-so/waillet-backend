@@ -38,7 +38,9 @@ pub(super) async fn open(s: &App, ip: IpAddr, c: auth::Claims, q: Open) -> Reply
     s.memory.admit_open(&c.sub, evm.is_some())?;
     let owner = address(&c.sub)?;
     let svc = &s.services;
-    let mut fresh = svc.snapshot_for_turn(&owner, evm, true).await;
+    let mut fresh = svc
+        .snapshot_for_turn(&owner, evm, true, crate::portfolio::defi::Scan::Portfolio)
+        .await;
     let details = fresh["details"].take();
     let [portfolio, positions] = dashboard::blocks(svc, &fresh, &details).await;
     let tokens = portfolio["tokens"].as_array().expect("portfolio rows");
