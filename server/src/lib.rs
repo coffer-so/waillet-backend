@@ -5,6 +5,9 @@ mod agent;
 mod auth;
 mod avalanche;
 mod chain;
+mod faq;
+mod faq_knowledge;
+mod faq_limit;
 mod guard;
 mod model;
 pub mod monitor;
@@ -178,6 +181,7 @@ fn routes(s: App) -> Router {
         .route("/v1/login", post(login))
         .route("/v1/wallet", get(wallet))
         .route("/v1/chat", post(chat))
+        .route("/v1/coffer/faq", faq::endpoint(s.clone()))
         .route("/v1/reset", post(reset))
         .layer(DefaultBodyLimit::max(4096))
         .layer(axum::middleware::map_response(

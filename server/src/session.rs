@@ -65,6 +65,7 @@ pub(super) struct Memory {
     chat: Mutex<Calls>,
     reads: Mutex<Calls>,
     inference: Semaphore,
+    pub(crate) faq: Semaphore,
     rpc: Semaphore,
 }
 
@@ -74,6 +75,7 @@ impl Memory {
             chat: Mutex::default(),
             reads: Mutex::default(),
             inference: Semaphore::new(2),
+            faq: Semaphore::new(4),
             rpc: Semaphore::new(8),
         }
     }

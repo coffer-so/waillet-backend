@@ -6,6 +6,18 @@ Production at **`https://waillet-be.coffer.so`** uses Venice with `deepseek-v4-1
 
 **[Full backend specification and runnable client](SPEC.md)** · [HTTP contract](SPEC.md#http-contract) · [Action selectors](SPEC.md#action-selectors-and-avalanche) · [Transfer plans](SPEC.md#unsigned-solana-transfer-plans) · [Errors](SPEC.md#errors-and-recovery)
 
+## Ask the public Coffer FAQ
+
+Send one question without a wallet, JWT or API key. Each request is independent.
+
+```sh
+curl -i https://waillet-be.coffer.so/v1/coffer/faq \
+  -H 'Content-Type: application/json' \
+  --data '{"question":"What does a Coffer LP token represent?"}'
+```
+
+A successful response contains only `answer`. Allow one request per IP per 60 seconds, with 50 overall. Invalid requests can consume a slot. The FAQ uses public Coffer data and cannot access a wallet or prepare a transaction. See the [browser example, quotas and privacy rules](SPEC.md#public-coffer-faq).
+
 ## Try the production chat
 
 With Node.js 22+, run `npm ci --prefix tools/playground --ignore-scripts` followed by `node tools/playground/server.mjs` and open [127.0.0.1:4178](http://127.0.0.1:4178/). The [local playground](tools/playground/README.md) creates a disposable wallet, authenticates with the real backend and keeps its JWT in memory. Use `Balance`, `Positions` or `What is a Coffer pool?`. On Avalanche, try `swap 0.5 AVAX to native USDC with 1% slippage`. Sign a test swap locally with the disposable demo key. Never fund this address. The playground cannot broadcast.

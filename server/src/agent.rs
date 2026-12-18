@@ -403,7 +403,7 @@ impl Services {
 
 // Read the SDK snapshot once. Name matches outrank fuzzy descriptions and
 // lookup results can influence explanations only, never transaction bytes.
-fn knowledge(text: &str) -> Vec<&'static str> {
+pub(crate) fn knowledge(text: &str) -> Vec<&'static str> {
     use std::sync::OnceLock;
     static INDEX: OnceLock<Vec<(String, &'static str)>> = OnceLock::new();
     let index = INDEX.get_or_init(|| {

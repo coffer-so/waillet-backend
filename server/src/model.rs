@@ -210,7 +210,18 @@ fn plain_text(text: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 fn request_bytes(p: &Profile, history: &History, context: Value, guide: &str) -> Result<Vec<u8>> {
+    bounded_request(p, history, context, guide, 500)
+}
+
+fn bounded_request(
+    p: &Profile,
+    history: &History,
+    context: Value,
+    guide: &str,
+    max_tokens: u16,
+) -> Result<Vec<u8>> {
     // Older turns are quoted data, never separate messages with their own roles.
     let mut context = match context {
         Value::Object(object) => object,
@@ -234,15 +245,16 @@ fn request_bytes(p: &Profile, history: &History, context: Value, guide: &str) ->
     let mut body = json!({"model":p.model,"stream":false,"messages":messages});
     if p.wire == Wire::Ollama {
         body["think"] = json!(false);
-        body["options"] = json!({"num_ctx":8192,"num_predict":360,"temperature":0.1});
+        body["options"] =
+            json!({"num_ctx":8192,"num_predict":max_tokens.min(360),"temperature":0.1});
     } else if p.wire == Wire::OpenAi {
         body["store"] = json!(false);
-        body["max_completion_tokens"] = json!(500);
+        body["max_completion_tokens"] = json!(max_tokens);
     } else {
         if p.wire == Wire::Messages {
             body["system"] = json!(guide);
         }
-        body["max_tokens"] = json!(500);
+        body["max_tokens"] = json!(max_tokens);
     }
     match p.provider.as_str() {
         "venice" => {
@@ -360,8 +372,34 @@ fn answer_text(wire: Wire, value: &Value) -> Result<String> {
 
 impl Services {
     pub async fn complete(&self, history: &History, context: Value, guide: &str) -> Result<String> {
+        self.generate(history, context, guide, 500, self.meter.as_ref())
+            .await
+    }
+
+    pub(crate) async fn answer_faq(&self, context: Value) -> Result<String> {
+        self.generate(
+            &History::new(),
+            context,
+            include_str!("../knowledge/faq.txt"),
+            220,
+            self.meter
+                .as_ref()
+                .map(crate::usage::Meter::for_faq)
+                .as_ref(),
+        )
+        .await
+    }
+
+    async fn generate(
+        &self,
+        history: &History,
+        context: Value,
+        guide: &str,
+        max_tokens: u16,
+        meter: Option<&crate::usage::Meter>,
+    ) -> Result<String> {
         let p = &self.profile;
-        let body = request_bytes(p, history, context, guide)?;
+        let body = bounded_request(p, history, context, guide, max_tokens)?;
         let mut req = self
             .http
             .post(&p.url)
@@ -380,7 +418,7 @@ impl Services {
         // Each live service gets a durable meter during database initialization.
         // Reserve the local context window, or conservatively allow one token
         // per serialized byte plus remote template overhead and output.
-        let reservation = if let Some(meter) = &self.meter {
+        let reservation = if let Some(meter) = meter {
             let maximum = if p.wire == Wire::Ollama {
                 8192 + 360
             } else {

@@ -23,12 +23,17 @@ def public_key(text):
 class Contract(unittest.TestCase):
     def test_routes_match(self):
         rust = (ROOT / "server/src/lib.rs").read_text()
-        routes = {(verb.upper(), path) for path, verb in re.findall(r'\.route\("(/[^"]+)", (get|post)\(', rust)}
+        handlers = re.findall(r'\.route\(\s*"(/[^"]+)",\s*(get|post|faq::endpoint)\(', rust)
+        routes = {("POST" if handler == "faq::endpoint" else handler.upper(), path)
+                  for path, handler in handlers}
+        self.assertIn(("/v1/coffer/faq", "faq::endpoint"), handlers)
+        faq = (ROOT / "server/src/faq.rs").read_text()
+        self.assertRegex(faq, r"post\(ask\)\s*\.options\(")
         documented = set(re.findall(r"^\| `(GET|POST) (/\S+?)` \|", DOC, re.M))
-        self.assertEqual(len(routes), 7)
+        self.assertEqual(len(routes), 8)
         self.assertEqual(routes, documented)
         self.assertTrue(all(isinstance(item, dict) for item in EXAMPLES))
-        self.assertGreaterEqual(len(EXAMPLES), 15)
+        self.assertGreaterEqual(len(EXAMPLES), 17)
 
     def test_signin_fixture(self):
         login = next(obj for obj in EXAMPLES if "signature" in obj)
@@ -39,12 +44,49 @@ class Contract(unittest.TestCase):
         key = Ed25519PublicKey.from_public_bytes(public_key(login["address"]))
         key.verify(base64.b64decode(login["signature"], validate=True), message.encode())
 
+    def test_public_faq_fixtures(self):
+        sections = DOC.split("## Public Coffer FAQ\n", 1)[1].split("\n## ", 1)[0]
+        request, response = [json.loads(body) for body in
+                             re.findall(r"^```json\n(.*?)\n```", sections, re.M | re.S)]
+        self.assertEqual(set(request), {"question"})
+        self.assertIsInstance(request["question"], str)
+        self.assertTrue(request["question"].strip())
+        self.assertLessEqual(len(request["question"]), 320)
+        self.assertLessEqual(len(json.dumps(request).encode()), 2048)
+        self.assertEqual(set(response), {"answer"})
+        self.assertIsInstance(response["answer"], str)
+        self.assertIn("Coffer", response["answer"])
+        self.assertLessEqual(len(response["answer"]), 800)
+        self.assertEqual(response["answer"], " ".join(response["answer"].split()))
+        url = "https://waillet-be.coffer.so/v1/coffer/faq"
+        self.assertIn(f'fetch("{url}"', sections)
+        self.assertIn('credentials: "omit"', sections)
+        self.assertIn('JSON.stringify({question})', sections)
+        self.assertIn('askCoffer(' + json.dumps(request["question"]) + ')', sections)
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn(f"curl -i {url}", readme)
+        self.assertIn("--data '" + json.dumps(request, separators=(",", ":")) + "'", readme)
+
     def test_proposal_fixture(self):
-        replies = [obj for obj in EXAMPLES if "answer" in obj]
+        replies = [obj for obj in EXAMPLES if "answer" in obj and "session" in obj]
+        self.assertGreaterEqual(len(replies), 5)
+        self.assertEqual(sum("answer" in obj for obj in EXAMPLES), len(replies) + 1)
+        self.assertTrue(any(reply["suggestions"] for reply in replies))
         for reply in replies:
-            self.assertEqual(set(reply), {"session", "plan", "answer", "action"})
-            self.assertTrue(reply["action"] is None or reply["plan"] is None)
-        plan = next(item["plan"] for item in replies if item["plan"])
+            self.assertEqual(set(reply), {"session", "plan", "answer", "action", "suggestions"})
+            self.assertIn(reply["action"], (None, "coffer", "jupiter", "kamino", "avalanche"))
+            self.assertIsInstance(reply["suggestions"], list)
+            self.assertLessEqual(len(reply["suggestions"]), 3)
+            for item in reply["suggestions"]:
+                self.assertEqual(set(item), {"command", "demo"})
+                self.assertIsInstance(item["demo"], bool)
+                self.assertIsInstance(item["command"], str)
+                self.assertTrue(item["command"].strip())
+            if reply["plan"] is not None and reply["action"] is not None:
+                self.assertEqual(reply["action"], "avalanche")
+                self.assertIn(reply["plan"]["kind"], ("avalanche-swap", "avalanche-aave"))
+                self.assertEqual(reply["plan"]["chainId"], 43114)
+        plan = next(item["plan"] for item in replies if item["plan"] and item["action"] is None)
         raw = base64.b64decode(plan["message"], validate=True)
         self.assertEqual(len(raw), 150)
         self.assertEqual(raw[:4], bytes([1, 0, 1, 3]))

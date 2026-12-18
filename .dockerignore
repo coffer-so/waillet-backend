@@ -5,5 +5,6 @@
 !server/src/**/*.rs
 !server/knowledge/coffer.jsonl
 !server/knowledge/guide.txt
+!server/knowledge/faq.txt
 !server/knowledge/COFFER-LICENSE
 !server/examples/smoke.rs

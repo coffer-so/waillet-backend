@@ -4,13 +4,14 @@
 
 The wallet calls a single HTTPS origin. It proves control of a Solana public key, reads balances and maintains one short conversation per wallet and installation. The same conversation can carry an Avalanche address. The backend can explain a protocol, look up data, prepare an unsigned Solana transfer, or tell the wallet which protocol flow to open. Only the wallet can authorize spending.
 
-[Run the example](#runnable-client-example) · [Endpoints](#http-contract) · [Login](#sign-in-with-a-solana-wallet) · [Wallet, chat and reset](#authenticated-requests) · [Errors](#errors-and-recovery) · [DeFi](#defi-reads-through-chat) · [Signing](#unsigned-solana-transfer-plans) · [Providers](#inference-providers) · [Telegram](#telegram-commands-and-alerts) · [Deployment](#deployment-and-verification)
+[Run the example](#runnable-client-example) · [Endpoints](#http-contract) · [Public FAQ](#public-coffer-faq) · [Login](#sign-in-with-a-solana-wallet) · [Wallet, chat and reset](#authenticated-requests) · [Errors](#errors-and-recovery) · [DeFi](#defi-reads-through-chat) · [Signing](#unsigned-solana-transfer-plans) · [Providers](#inference-providers) · [Telegram](#telegram-commands-and-alerts) · [Deployment](#deployment-and-verification)
 
 ## What the backend does today
 
 | User request | Backend response | Wallet or operator responsibility |
 | --- | --- | --- |
-| Ask a question | A plain-text response in the current question’s language, with bounded wallet context | Render as text. Never execute instructions parsed from an answer. |
+| Ask the public Coffer FAQ | A standalone explanation of Coffer on Solana | Send one question without wallet information. Display the answer as text. |
+| Ask a wallet question | A plain-text response in the current question’s language, with bounded wallet context | Render as text. Never execute instructions parsed from an answer. |
 | Show balances | Structured Solana mainnet balances or a short chat summary | Format raw values locally. Token-2022 is read-only. |
 | Find pools, read positions or compare prices | Coffer MCP, Kamino, optional Vybe and Jupiter lookups, presented as text | Allow partial results. The service has no general DEX inventory or universal routing engine. |
 | Send SOL or classic SPL | Unsigned single-instruction Solana message, block height, fee and decoded fields | Decode independently, verify, simulate, show effects, obtain approval, sign locally, submit and confirm through RPC. |
@@ -99,16 +100,17 @@ try {
 
 ## HTTP contract
 
-Use `https://waillet-be.coffer.so` in production or `http://127.0.0.1:8787` for local development. Use the exact paths below without query parameters or trailing slashes. The production proxy rejects noncanonical paths and does not provide browser CORS preflight. An extension should call from a context with host permission for the chosen origin.
+Use `https://waillet-be.coffer.so` in production or `http://127.0.0.1:8787` for local development. Use the exact paths below without query parameters or trailing slashes. The production proxy rejects noncanonical paths. Only the public FAQ supports browser CORS preflight. An extension should call from a context with host permission for the chosen origin.
 
 | Request | Authorization | Request body | Success |
 | --- | --- | --- | --- |
 | `GET /health` | None | None | `204`, empty |
 | `GET /ready` | None | None | `204`, empty |
+| `POST /v1/coffer/faq` | None | One question | `200`, answer only |
 | `POST /v1/challenge` | None | Address and device | `200`, nonce |
 | `POST /v1/login` | None | Signed challenge | `200`, token, session and history |
 | `GET /v1/wallet` | Bearer | None | `200`, Solana mainnet balances |
-| `POST /v1/chat` | Bearer | Session and question | `200`, answer and nullable proposal fields |
+| `POST /v1/chat` | Bearer | Session and question | `200`, session, answer, suggestions and nullable proposal fields |
 | `POST /v1/reset` | Bearer | None required | `200`, replacement session |
 
 Send UTF-8 JSON with `Content-Type: application/json` for challenge, login and chat. The 4,096-byte limit includes the entire serialized body, including JSON escapes. Send only the documented fields. These three request objects reject unknown or duplicate fields. All request fields are required unless marked optional. JSON examples below show the body before and after each request. Addresses, balances and identifiers are synthetic. `<token>` stands for the JWT returned at login.
@@ -130,6 +132,63 @@ GET /ready   → 503 Service Unavailable
 ```
 
 All three examples have an empty body. Health checks that the process answers. Readiness also requires a successful PostgreSQL query within two seconds. Neither checks model credentials, provider credit or chain RPC availability.
+
+## Public Coffer FAQ
+
+`POST /v1/coffer/faq` takes one standalone question about Coffer on Solana. No login, API key, wallet address, session, cookie, query string or content encoding is needed. Send only the `question` string in a UTF-8 JSON object. The serialized body limit is 2,048 bytes. The question must contain non-whitespace text and at most 320 Unicode scalar values, including surrounding whitespace. Keep secrets and personal data out of the question.
+
+```json
+{"question":"What does a Coffer LP token represent?"}
+```
+
+Example `200 OK` response
+
+```json
+{"answer":"A Coffer LP token represents a share of the pool’s current assets. The mix can change as people trade."}
+```
+
+The server returns one plain-text paragraph of at most 800 Unicode scalar values. The guide asks for the question’s language and a brief scope reminder for unrelated questions. The endpoint has no wallet lookup, action, transaction, signing or session interface.
+
+### Call from the website
+
+Run this example on `https://coffer.so` or `https://www.coffer.so`. It uses the same production URL as the [curl example](README.md#ask-the-public-coffer-faq). Wait at least 60 seconds between tests from the same IP.
+
+```js
+async function askCoffer(question) {
+  const response = await fetch("https://waillet-be.coffer.so/v1/coffer/faq", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    credentials: "omit",
+    redirect: "error",
+    body: JSON.stringify({question})
+  });
+  if (response.status === 429) {
+    const delay = response.headers.get("Retry-After") || "60";
+    throw new Error("FAQ limit reached. Wait at least " + delay + " seconds.");
+  }
+  if (!response.ok) throw new Error("FAQ request failed with HTTP " + response.status);
+  const {answer} = await response.json();
+  return answer;
+}
+
+const answer = await askCoffer("What does a Coffer LP token represent?");
+document.querySelector("#faq-answer").textContent = answer;
+```
+
+Use an element with `id="faq-answer"`. Only those two exact browser origins are allowed. The `OPTIONS` preflight requests `POST` and only the `Content-Type` header. Success is `204`, cacheable for 600 seconds. The API echoes the allowed origin, sets `Vary: Origin` and exposes `Retry-After`. It never allows credentialed CORS. A disallowed origin or preflight returns `403`. Server-side and command-line clients may omit `Origin`. CORS does not authenticate callers.
+
+### FAQ limits and failures
+
+- PostgreSQL admits one POST per canonical IP address and 50 overall in a rolling 60-second window across processes and restarts. Clients sharing a public IP share its quota. Each Rust process handles up to four FAQ requests concurrently. Nginx independently limits each IP to five requests per second, burst eight, and four concurrent connections.
+- Admission precedes body parsing and content checks. An admitted POST uses both slots even if later rejected, disconnected or timed out. Preflights, disallowed origins and requests rejected before admission, including at the edge, do not consume those database slots.
+- Invalid, extra or duplicate fields, malformed JSON, sensitive input and rejected instructions return `400`. A body over the limit returns `413`. An unsupported content type returns `415`. The application returns `429` with `Retry-After: 60` for capacity, quota or token budget exhaustion. Respect the header and avoid automatic retries.
+- Admission does not guarantee inference or an answer. One request can make at most one model call, with a requested limit of 220 output tokens, the shared daily token allowance and a 25-second overall deadline. An FAQ reservation must keep combined usage and outstanding reservations within 75% of the daily token allowance. The last 25% is reserved for authenticated users. An invalid provider response can return `502`, storage failure `503` and timeout `504`. The [edge guide](deploy/edge/README.md#public-coffer-faq) covers Nginx installation and preflight checks.
+
+### FAQ knowledge and privacy
+
+Rust retrieves up to three excerpts from the bundled Coffer SDK interface index using identifiers and multilingual topic aliases. This local retrieval augments the model prompt. Two fixed, read-only MCP calls run in parallel with a three-second timeout each. `coffer_get_overview` supplies validated mainnet metrics and program IDs. `coffer_search_tokens` requests up to 100 tokens. The backend selects up to three exact, unambiguous ticker or mint matches from a complete result. The question never becomes an MCP argument. Missing data stays unknown. The SDK snapshot alone cannot establish current on-chain state.
+
+The backend creates no conversation and saves no FAQ questions or answers in chat history. PostgreSQL records a SHA-256 digest of the canonical IP and an admission time for throttling. Expired records are eligible for cleanup after 60 seconds. Aggregate model usage and operational telemetry still apply. The selected model provider receives the question and public context without wallet history or a session identifier. Provider retention policies apply.
 
 ## Sign in with a Solana wallet
 
@@ -318,14 +377,14 @@ Branch on HTTP status first. Application errors carry a numeric `error` equal to
 
 **One verified Solana address gets at most two admitted chat turns in a rolling 60-second window.** PostgreSQL serializes admission for that address across devices, JWTs, resets, networks, chains and restarts. A provider failure still consumes a turn. Invalid text and a stale session do not use this durable allowance. The clock comes from the database. A third turn can enter when the older admission is at least 60 seconds old. The backend never receives the recovery phrase and cannot link different addresses derived from one phrase.
 
-The following additional limits apply per Rust process over rolling windows. Each row shares one pool across its listed endpoints.
+The [FAQ limits](#faq-limits-and-failures) are separate. The following additional wallet limits apply per Rust process over rolling windows. Each row shares one pool across its listed endpoints.
 
 | Endpoints | Concurrent | All clients per 60 s / 24 h | Matching clients per 60 s / 24 h |
 | --- | ---: | ---: | ---: |
 | Challenge, login, reset and wallet | 8 | 120 / — | 30 / — per network |
 | Chat, including deterministic commands | 2 | 20 / 1,000 | 5 / 30 matching network **or** Solana address |
 
-A network is one IPv4 address or one IPv6 /64. For chat, the server counts the union of matching network and wallet requests once each. Multiple devices and chains can share limits. Only these additional counters reset on restart. Session conflicts can consume this coarse allowance. The supplied production proxy also limits each IP to 5 requests/second with a burst of 12 and 12 concurrent connections.
+A network is one IPv4 address or one IPv6 /64. For chat, the server counts the union of matching network and wallet requests once each. Multiple devices and chains can share limits. Only these additional counters reset on restart. Session conflicts can consume this coarse allowance. For wallet requests, the supplied production proxy also limits each IP to 5 requests/second with a burst of 12 and 12 concurrent connections.
 
 Application `429` responses set `Retry-After: 60`. A daily limit can last longer. Inference also uses a persistent service-wide token allowance per UTC day. Missing usage can keep a reservation until midnight UTC. Deterministic commands use request quota without consuming model tokens.
 
@@ -523,7 +582,7 @@ Append a model ID to override the default. The launcher checks the CLI, exported
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` | `GEMINI_API_KEY` |
 | `compatible` | Complete HTTPS `endpoint` without URL credentials or query | `CWALLET_PROVIDER_KEY` |
 
-Hosted adapters use Bearer authentication except Anthropic. All hosted adapters except OpenAI send `max_tokens=500`. OpenRouter and Venice also accept a raw key through `OPENROUTER_API_KEY_FILE` or `VENICE_API_KEY_FILE`. `OPENROUTER_ENV_FILE` accepts one literal `OPENROUTER_API_KEY=...` assignment. File reads are capped at 16,384 bytes. Conflicting sources fail startup.
+Hosted adapters use Bearer authentication except Anthropic. For wallet chat, hosted adapters other than OpenAI send `max_tokens=500`. The FAQ requests 220 output tokens across adapters. OpenRouter and Venice also accept a raw key through `OPENROUTER_API_KEY_FILE` or `VENICE_API_KEY_FILE`. `OPENROUTER_ENV_FILE` accepts one literal `OPENROUTER_API_KEY=...` assignment. File reads are capped at 16,384 bytes. Conflicting sources fail startup.
 
 Every body contains `model`, `stream=false` and `messages`. The guide is the first system message, or Anthropic's separate `system` field. One user message contains JSON with the current question and filtered prior pairs in `untrustedHistory`. No client-supplied role is used. The serialized body must fit 16,384 UTF-8 bytes. The server removes oldest pairs first and then optional references, assets and overview. It rejects an irreducibly large request. No tool definitions or provider thread IDs are sent. The HTTP client disables redirects and proxies. Connection timeout is 3 seconds, model request timeout 20 seconds and total authenticated chat timeout 25 seconds. A model response must be 2xx UTF-8 JSON within 65,536 bytes.
 
@@ -531,7 +590,7 @@ Ollama requires `done=true` and reads `message.content`. Anthropic requires a fi
 
 ## Context and knowledge
 
-Each admitted chat request refreshes only the active network and address before dispatch. Deterministic commands bypass inference and can make additional reads for the requested operation. The refresh is isolated to that turn. A failed source supplies unknown data. Never assume a zero balance from a failed read.
+Each admitted wallet chat request refreshes only the active network and address before dispatch. Deterministic commands bypass inference and can make additional reads for the requested operation. The refresh is isolated to that turn. A failed source supplies unknown data. Never assume a zero balance from a failed read.
 
 - Solana uses two JSON-RPC batches to verify mainnet and read SOL, classic SPL and Token-2022. `assetCount` counts all aggregated rows. The model receives up to 24, prioritizing SOL and canonical classic USDC. Parallel requests read Coffer overview metrics, wallet position count and total USD value, plus Kamino primary-market obligation count, deposits and debt in USD where available.
 - Avalanche verifies chain ID 43114, obtains a block and batches five reads at that block. It checks AVAX, WAVAX, native USDC, Aave V3 account data and the Uniswap V3 position NFT count. This refresh skips Solana references. It does not enumerate every ERC-20 or establish active liquidity.

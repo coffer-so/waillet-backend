@@ -34,3 +34,9 @@ CREATE TABLE IF NOT EXISTS model_usage (
     unknown_calls bigint NOT NULL CHECK (unknown_calls BETWEEN 0 AND calls),
     reserved_tokens bigint NOT NULL CHECK (reserved_tokens >= 0)
 );
+
+-- The public FAQ has its own rolling window. Admission keeps at most 50 rows.
+CREATE TABLE IF NOT EXISTS faq_admissions (
+    ip_hash bytea PRIMARY KEY CHECK (octet_length(ip_hash) = 32),
+    admitted_at timestamptz NOT NULL
+);

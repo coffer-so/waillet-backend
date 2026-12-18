@@ -38,6 +38,15 @@ impl Meter {
         }
     }
 
+    // Keep the last quarter of the shared daily budget for authenticated users.
+    // The lower ceiling is enforced by the same atomic PostgreSQL reservation.
+    pub(crate) fn for_faq(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            limit: self.limit - self.limit.div_euclid(4) - i64::from(self.limit % 4 != 0),
+        }
+    }
+
     pub(crate) async fn snapshot(&self) -> Result<Usage> {
         let (input, output, unknown, calls, reserved, lifetime): (i64, i64, i64, i64, i64, String) =
             sqlx::query_as(
@@ -266,7 +275,13 @@ mod tests {
                 ..Usage::default()
             }
         );
-        let (one, two) = tokio::join!(meter.reserve(60), meter.reserve(60));
+        assert!(matches!(
+            meter.for_faq().reserve(76).await,
+            Err(Failure::Busy)
+        ));
+        assert_eq!(Meter::new(pool.clone(), 101).for_faq().limit, 75);
+        let faq = meter.for_faq();
+        let (one, two) = tokio::join!(faq.reserve(60), faq.reserve(60));
         let admitted = match (one, two) {
             (Ok(r), Err(Failure::Busy)) | (Err(Failure::Busy), Ok(r)) => r,
             _ => panic!("Only one concurrent request fits"),
@@ -322,6 +337,10 @@ mod tests {
                 reserved: 60
             }
         );
+        assert!(matches!(
+            restarted.for_faq().reserve(1).await,
+            Err(Failure::Busy)
+        ));
         assert!(matches!(restarted.reserve(21).await, Err(Failure::Busy)));
         let mut late = restarted.reserve(20).await.unwrap();
         assert!(matches!(meter.reserve(1).await, Err(Failure::Busy)));

@@ -43,3 +43,7 @@ The model assumes private tmpfs, correct file timestamps and the two reviewed wr
 ## Wallet chat quota
 
 For one authenticated subject, the first admission creates a row with one timestamp. The model begins with one or two stored timestamps and checks one subsequent atomic admission. Two timestamps in the last 60 seconds exclude a third. The oldest admission expires exactly at the boundary. A refusal preserves both times. Cleanup only forgets a row once its latest admission has expired. This translation assumes nondecreasing database time, unique address encodings, collision resistance and serialized updates to the same PostgreSQL row. Network counters and the mapping from a recovery phrase to potentially many addresses are outside this property.
+
+## Anonymous Coffer FAQ quota
+
+The FAQ table has one row per canonical IP digest. The admission transaction takes an exclusive table lock before a separate statement reads the database clock and counts live rows. From any valid state the model checks one serialized step, including exact expiry at 60 seconds. A grant consumes a global slot and updates the caller’s timestamp. A refusal leaves active rows intact. This assumes a nondecreasing clock, PostgreSQL READ COMMITTED visibility after the lock, collision resistance and a correctly configured trusted proxy. It does not prevent a caller using several IP addresses from consuming several global slots. The PostgreSQL tests race independent connection pools and exercise restart and cleanup.

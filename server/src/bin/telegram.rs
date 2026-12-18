@@ -204,8 +204,8 @@ fn command<'a>(update: &'a Value, chat: i64, name: &str) -> Option<&'a str> {
 fn event_line(e: &Event) -> String {
     // Allowlist at the egress boundary even if the snapshot schema later changes.
     let kind = match e.kind.as_str() {
-        k @ ("challenge" | "login" | "wallet" | "chat" | "reset" | "sweep" | "panic" | "model"
-        | "rpc" | "mcp" | "jupiter" | "kamino" | "vybe" | "budget" | "database"
+        k @ ("challenge" | "login" | "wallet" | "chat" | "faq" | "reset" | "sweep" | "panic"
+        | "model" | "rpc" | "mcp" | "jupiter" | "kamino" | "vybe" | "budget" | "database"
         | "startup" | "cancelled") => k,
         _ => "unknown",
     };

@@ -229,6 +229,7 @@ pub(crate) async fn observe(State(m): State<Arc<Monitor>>, req: Request, next: N
         Some("/v1/login") => "login",
         Some("/v1/reset") => "reset",
         Some("/v1/chat") => "chat",
+        Some("/v1/coffer/faq") => "faq",
         Some("/v1/wallet") => "wallet",
         Some("/health" | "/ready") => "database",
         _ => "unknown",

@@ -26,5 +26,9 @@
   "wallet-rate": {
     "domain": "proofs/wallet-rate.smt2",
     "violation": "proofs/wallet-rate-violation.smt2"
+  },
+  "faq-rate": {
+    "domain": "proofs/faq-rate.smt2",
+    "violation": "proofs/faq-rate-violation.smt2"
   }
 }

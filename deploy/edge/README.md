@@ -22,4 +22,17 @@ Both readiness probes should return 204. Port 443 admits the [Cloudflare origin 
 
 Cloudflare shares its source ranges across customers. The allowlist cannot authenticate a specific zone. Consider a zone-specific client certificate for authenticated origin pulls. Review [IPv4](https://www.cloudflare.com/ips-v4) and [IPv6](https://www.cloudflare.com/ips-v6) against `cloudflare.txt` when Cloudflare changes the list. Update that file, rerun the installer, then remove retired Waillet rules from UFW after checking ownership. The installer never resets the firewall.
 
+## Public Coffer FAQ
+
+Only `POST /v1/coffer/faq` and its `OPTIONS` preflight reach the FAQ handler. Nginx strips credentials, replaces the client IP and forwards the browser's origin and preflight fields. Rust checks the origin and enforces a rolling limit of one accepted request per IP and 50 overall in 60 seconds. Separate edge flood controls protect this route without consuming wallet API capacity.
+
+After updating the reviewed files on an existing HTTPS host, run the following from `/opt/waillet` as root. The command renders the TLS configuration, tests it and reloads Nginx. It restores the previous configuration on validation or reload failure. It does not request certificates or change firewall rules.
+
+```sh
+bash deploy/edge/install.sh waillet-be.coffer.so --reload
+curl -i -X OPTIONS https://waillet-be.coffer.so/v1/coffer/faq \
+  -H 'Origin: https://coffer.so' -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type'
+```
+
 For offline tests use `NGINX_BIN=/usr/sbin/nginx python3 tests/edge.py` as an ordinary user. These tests use private temporary directories, ephemeral loopback ports and a test certificate.

@@ -12,9 +12,21 @@ BINDINGS = {
     "server/schema.sql": [
         "nonce uuid PRIMARY KEY",
         "wallet_hash bytea PRIMARY KEY",
+        "ip_hash bytea PRIMARY KEY",
         "PRIMARY KEY (address, device)",
         "CHECK (jsonb_array_length(history) <= 6)",
     ],
+    "server/src/faq_limit.rs": [
+        "LOCK TABLE faq_admissions IN EXCLUSIVE MODE",
+        "SELECT clock_timestamp() AS ts, sha256($1) AS peer",
+        "WHERE a.admitted_at <= instant.ts - interval '60 seconds' AND a.ip_hash <> instant.peer",
+        "WHERE (SELECT count(*) FROM faq_admissions WHERE admitted_at > instant.ts - interval '60 seconds') < 50",
+        "ON CONFLICT (ip_hash) DO UPDATE SET admitted_at = excluded.admitted_at",
+        "WHERE a.admitted_at <= excluded.admitted_at - interval '60 seconds'",
+        ".bind(ip.to_canonical().to_string().as_bytes())",
+        "tx.commit().await?; if admitted == 1",
+    ],
+    "server/src/faq.rs": ["s.store.admit_faq(ip).await?;"],
     "server/src/lib.rs": [
         "s.store.admit_chat(&c.sub).await?;",
         "upstream::bounded(chat_turn(&s, ip, c, q)).await",
@@ -60,7 +72,7 @@ BINDINGS = {
         'println!("{}",log_line(&e,id));',
         'let kind=match req.extensions().get::<MatchedPath>().map(MatchedPath::as_str){'
         'Some("/v1/challenge")=>"challenge",Some("/v1/login")=>"login",'
-        'Some("/v1/reset")=>"reset",Some("/v1/chat")=>"chat",Some("/v1/wallet")=>"wallet",'
+        'Some("/v1/reset")=>"reset",Some("/v1/chat")=>"chat",Some("/v1/coffer/faq")=>"faq",Some("/v1/wallet")=>"wallet",'
         'Some("/health"|"/ready")=>"database",_=>"unknown",};let id=Uuid::new_v4();',
         "m.record(kind,response.status().as_u16(),start.elapsed().as_millis()as u64,Some(id),);",
         "SELECT count(DISTINCT address),count(*),"
@@ -88,7 +100,7 @@ BINDINGS = {
         "if out.replies.len()<10{let reply=render(cmd,out.latest.as_ref());out.replies.push_back(reply);}",
         'self.call("sendMessage",json!({"chat_id":self.chat,"text":text,'
         '"link_preview_options":{"is_disabled":true}}))',
-        'let kind=match e.kind.as_str(){k@("challenge"|"login"|"wallet"|"chat"|"reset"|"sweep"'
+        'let kind=match e.kind.as_str(){k@("challenge"|"login"|"wallet"|"chat"|"faq"|"reset"|"sweep"'
         '|"panic"|"model"|"rpc"|"mcp"|"jupiter"|"kamino"|"vybe"|"budget"|"database"'
         '|"startup"|"cancelled")=>k,_=>"unknown",};',
         'format!("{} · {kind} · status {} · {} ms",e.at,e.status,e.ms)',
@@ -111,6 +123,13 @@ BINDINGS = {
 
 # A broken guard or field should give a concrete SAT counterexample.
 MUTATIONS = {
+    "faq-rate": [
+        ("(< total 50)", "(<= total 50)"),
+        ("(<= lastAt limit)", "true"),
+        ("(<= lastAt limit)", "(< lastAt limit)"),
+        ("(ite grant now lastAt)", "now"),
+        ("(ite grant 1 0)", "0"),
+    ],
     "wallet-rate": [
         ("(not hasPrevious)", "true"),
         ("(<= previous limit)", "(< previous limit)"),

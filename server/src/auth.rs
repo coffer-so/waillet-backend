@@ -74,6 +74,11 @@ impl Store {
         sqlx::query("DELETE FROM chat_admissions WHERE latest_at <= now() - interval '60 seconds'")
             .execute(&self.pool)
             .await?;
+        sqlx::query(
+            "DELETE FROM faq_admissions WHERE admitted_at <= now() - interval '60 seconds'",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

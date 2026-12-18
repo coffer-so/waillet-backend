@@ -56,7 +56,12 @@ class EdgeConfig(unittest.TestCase):
     def test_installer_order_and_renewal(self):
         script = (EDGE / "install.sh").read_text()
         self.assertLess(script.index('publish "$work/http"'), script.index("certbot certonly"))
-        self.assertLess(script.index("certbot certonly"), script.index('publish "$work/tls"'))
+        self.assertLess(script.index("certbot certonly"), script.rindex('publish "$work/tls"'))
+        reload = script.split('if [[ ${2:-} == --reload ]]; then', 1)[1].split('fi\n', 1)[0]
+        self.assertIn('ssl_certificate /etc/letsencrypt/live/$host/fullchain.pem;', reload)
+        self.assertIn('publish "$work/tls"', reload)
+        self.assertIn('exit 0', reload)
+        self.assertLess(script.index('== --reload ]]; then'), script.index('ufw allow'))
         self.assertIn("certbot.timer", script)
         self.assertIn("--keep-until-expiring", script)
         self.assertIn("done < cloudflare.txt", script)
@@ -72,12 +77,20 @@ def free_port():
 
 class Capture(BaseHTTPRequestHandler):
     def do_GET(self):
+        self.server.route = (self.command, self.path)
         self.server.headers = self.headers
         self.server.body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.send_response(204)
+        if self.path == "/v1/coffer/faq":
+            self.send_header("Access-Control-Allow-Origin", "https://coffer.so")
+            self.send_header("Access-Control-Allow-Methods", "POST")
+            self.send_header("Access-Control-Allow-Headers", "content-type")
+            self.send_header("Set-Cookie", "fixture=sensitive-example")
+            self.send_header("Cache-Control", "public")
         self.end_headers()
 
     do_POST = do_GET
+    do_OPTIONS = do_GET
 
     def log_message(self, *args):
         pass
@@ -140,7 +153,9 @@ class TestOrigin(unittest.TestCase):
                         client = http.client.HTTPConnection("127.0.0.1", http_port, timeout=3)
                     try:
                         client.request(method, path, headers={"Host": HOST, **(headers or {})}, body=body)
-                        return client.getresponse().status
+                        response = client.getresponse()
+                        backend.response_headers = response.headers
+                        return response.status
                     finally:
                         client.close()
 
@@ -177,6 +192,56 @@ class TestOrigin(unittest.TestCase):
             self.assertEqual(len(backend.body), 65536)
             self.assertEqual(backend.headers["Content-Type"], "application/gzip")
             self.assertEqual(backend.headers["Authorization"], "Bearer sensitive-example")
+
+    def test_public_faq_isolated_headers_and_preflight(self):
+        path = "/v1/coffer/faq"
+        origin = "https://coffer.so"
+        with self.origin(cloudflare=True) as (request, backend):
+            headers = {"CF-Connecting-IP": "2001:db8::8", "Origin": origin,
+                       "Authorization": "Bearer sensitive-example", "Cookie": "secret=sensitive-example",
+                       "X-Real-IP": "203.0.113.11", "X-Forwarded-For": "203.0.113.22",
+                       "X-Custom": "sensitive-example"}
+            preflight = dict(headers, **{"Access-Control-Request-Method": "POST",
+                                        "Access-Control-Request-Headers": "content-type"})
+            self.assertEqual(request(path, "OPTIONS", preflight), 204)
+            self.assertEqual(backend.route, ("OPTIONS", path))
+            self.assertEqual(backend.headers["Access-Control-Request-Method"], "POST")
+            self.assertEqual(backend.headers["Access-Control-Request-Headers"], "content-type")
+            self.assertEqual(backend.headers["Origin"], origin)
+            self.assertNotIn("Authorization", backend.headers)
+            self.assertNotIn("Cookie", backend.headers)
+            self.assertEqual(backend.response_headers["Access-Control-Allow-Origin"], origin)
+            self.assertEqual(backend.response_headers["Access-Control-Allow-Methods"], "POST")
+            self.assertEqual(backend.response_headers["Access-Control-Allow-Headers"], "content-type")
+            body = '{"question":"Как работает Coffer?"}'.encode()
+            headers["Content-Type"] = "application/json"
+            self.assertEqual(request(path, "POST", headers, body), 204)
+            self.assertEqual(backend.route, ("POST", path))
+            self.assertEqual(backend.body, body)
+            self.assertEqual(backend.headers["Host"], HOST)
+            self.assertEqual(backend.headers["Origin"], origin)
+            self.assertEqual(backend.headers["X-Real-IP"], "2001:db8::8")
+            self.assertEqual(backend.headers["Content-Type"], "application/json")
+            for name in ("Authorization", "Cookie", "X-Forwarded-For", "CF-Connecting-IP", "X-Custom"):
+                self.assertNotIn(name, backend.headers)
+            self.assertNotIn("Set-Cookie", backend.response_headers)
+            self.assertEqual(backend.response_headers.get_all("Cache-Control"), ["no-store"])
+            self.assertEqual(request(path, "POST", {"CF-Connecting-IP": "203.0.113.1"}, b"{}"), 204)
+            self.assertNotIn("Origin", backend.headers)
+            self.assertEqual(request(path, "POST", {"Origin": origin}, b"{}"), 403)
+
+    def test_only_exact_faq_route_and_methods(self):
+        path = "/v1/coffer/faq"
+        with self.origin() as (request, backend):
+            for method in ("GET", "HEAD", "PUT", "DELETE"):
+                self.assertEqual(request(path, method), 403)
+            for invalid in (path + "/", path + "?sensitive-example", path + "/chat",
+                            "/v1/coffer//faq", "/v1/coffer/%66aq", "/v1/coffer"):
+                self.assertEqual(request(invalid, "POST"), 404)
+            self.assertEqual(request(path, "POST", body=b"x" * 4097), 413)
+            self.assertEqual(request(path, "POST", tls=False), 404)
+            self.assertEqual(request("/v1/chat", "OPTIONS"), 403)
+            self.assertFalse(hasattr(backend, "route"))
 
     def test_only_valid_cloudflare_visitors(self):
         with self.origin(cloudflare=True) as (request, backend):

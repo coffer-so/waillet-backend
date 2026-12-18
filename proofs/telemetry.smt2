@@ -34,14 +34,15 @@
     (ite (= route "/v1/login") "login"
     (ite (= route "/v1/reset") "reset"
     (ite (= route "/v1/chat") "chat"
+    (ite (= route "/v1/coffer/faq") "faq"
     (ite (= route "/v1/wallet") "wallet"
-    (ite (or (= route "/health") (= route "/ready")) "database" "unknown"))))))
+    (ite (or (= route "/health") (= route "/ready")) "database" "unknown")))))))
     status elapsed))
 
 ; Snapshot labels are untrusted at the bot boundary, even for the last error.
 (declare-const label String)
 (define-fun known ((k String)) Bool
-  (or (= k "challenge") (= k "login") (= k "wallet") (= k "chat")
+  (or (= k "challenge") (= k "login") (= k "wallet") (= k "chat") (= k "faq")
       (= k "reset") (= k "sweep") (= k "panic") (= k "model")
       (= k "rpc") (= k "mcp") (= k "jupiter") (= k "kamino")
       (= k "vybe") (= k "budget") (= k "database") (= k "startup")
