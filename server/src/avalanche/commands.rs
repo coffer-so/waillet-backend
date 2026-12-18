@@ -166,6 +166,20 @@ fn russian_swap(words: &[&str]) -> Intent<'static> {
     }
 }
 
+// The extension constructs the reverse route locally. Match its complete
+// six-word grammar before normalizing punctuation, prefixes or chain suffixes.
+fn reverse_handoff(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<_> = lower.split_whitespace().collect();
+    let ["uniswap", "swap", amount, "usdc", "to", "wavax"] = words.as_slice() else {
+        return false;
+    };
+    let whole = amount.split('.').next().unwrap_or_default();
+    whole.len() <= 27
+        && (whole == "0" || !whole.starts_with('0'))
+        && fixed(amount, 6).is_some_and(|n| n > 0)
+}
+
 type Reply = (String, Option<Value>, Option<&'static str>);
 
 impl Services {
@@ -176,7 +190,9 @@ impl Services {
             .to_lowercase();
         let words: Vec<_> = lower.split_whitespace().collect();
         let russian = matches!(words.first(), Some(&"обменяй" | &"свапни" | &"поменяй"));
-        let intent = if russian {
+        let intent = if reverse_handoff(text) {
+            Intent::Wallet
+        } else if russian {
             russian_swap(&words)
         } else {
             parse(&words)
@@ -259,6 +275,45 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn only_exact_reverse_commands_open_the_local_builder() {
+        let service = Services::production(
+            crate::model::Profile::configured("provider='ollama'\nmodel='test'", |_| None).unwrap(),
+        );
+        let address = "0x1111111111111111111111111111111111111111";
+        for command in [
+            "Uniswap swap 10 USDC to WAVAX",
+            "uniswap swap 0.000001 usdc to wavax",
+        ] {
+            let (_, plan, action) = service
+                .evm_command(address, command)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(plan.is_none());
+            assert_eq!(action, Some("avalanche"));
+        }
+        for command in [
+            "swap 10 USDC to WAVAX",
+            "Uniswap swap 0 USDC to WAVAX",
+            "Uniswap swap 0.0000001 USDC to WAVAX",
+            "Uniswap swap .1 USDC to WAVAX",
+            "Uniswap swap 01 USDC to WAVAX",
+            "Uniswap swap 1000000000000000000000000000 USDC to WAVAX",
+            "Uniswap swap 1 USDC to WAVAX.",
+            "Uniswap swap 1 USDC to WAVAX on avalanche",
+            "Uniswap swap 1 USDC to AVAX",
+            "Uniswap swap 1 USDC to WAVAX and send",
+        ] {
+            let (_, plan, action) = service
+                .evm_command(address, command)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(plan.is_none() && action.is_none(), "{command}");
+        }
+    }
+
     #[test]
     fn consistent_command_scope_and_translated_swap() {
         for command in [

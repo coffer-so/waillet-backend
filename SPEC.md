@@ -402,9 +402,9 @@ Solana JSON-RPC defaults to `https://api.mainnet-beta.solana.com` and can be ove
 | Solana | First two words `Coffer swap`, `Coffer add`, `Coffer remove`, `Coffer create` | `"coffer"` |
 | Solana | First two words `Jupiter swap` | `"jupiter"` |
 | Solana | First two words `Kamino supply`, `Kamino borrow`, `Kamino repay`, `Kamino withdraw`, with the amountless exceptions below | `"kamino"` |
-| Avalanche | Validated Aave and Uniswap swap requests below. Wallet-only handoffs include `Uniswap LP`, `wrap`, `unwrap` and `send` | `"avalanche"` |
+| Avalanche | Validated Aave and Uniswap swap requests below. Wallet-only handoffs include `Uniswap swap 10 USDC to WAVAX`, `Uniswap LP`, `wrap`, `unwrap` and `send` | `"avalanche"` |
 
-Wallet-only prefix matches do not validate trailing arguments. Even `Coffer create` alone yields a selector. A complete Solana `Swap` request uses quote parsing. Without an amount, `Kamino supply`, `Kamino supply SOL`, `Kamino supply USDC`, `Swap SOL to USDC`, `Swap AVAX to USDC` and `Aave supply USDC` route to the model on their respective networks for examples. The model cannot select an amount for a transaction. A prefixed `Coffer swap` or `Jupiter swap` hands off to the client. No selector carries program instructions, a route, pool parameters, risk calculations, approvals or calldata. Preserve the request locally and ask for missing details before constructing anything.
+The reverse swap to WAVAX requires exactly six words, a positive USDC amount, at most 27 integer digits without leading zeros and up to six decimal places. Only the extension constructs this route. Other wallet-only prefix matches do not validate trailing arguments. Even `Coffer create` alone yields a selector. A complete Solana `Swap` request uses quote parsing. Without an amount, `Kamino supply`, `Kamino supply SOL`, `Kamino supply USDC`, `Swap SOL to USDC`, `Swap AVAX to USDC` and `Aave supply USDC` route to the model on their respective networks for examples. The model cannot select an amount for a transaction. A prefixed `Coffer swap` or `Jupiter swap` hands off to the client. No selector carries program instructions, a route, pool parameters, risk calculations, approvals or calldata. Preserve the request locally and ask for missing details before constructing anything.
 
 Example Avalanche request
 

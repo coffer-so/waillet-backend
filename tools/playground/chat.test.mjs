@@ -191,3 +191,22 @@ test("late, malformed and cross-chain suggestions are ignored", async () => {
   ui.choices()[0].onclick();
   assert.equal(ui.get("#message").value,"Quote 0.1 SOL to USDC");
 });
+
+test("both disposable wallets warn against funding independently of model text", async () => {
+  const ui = await page();
+  await ui.send(null, "What should I do?", []);
+  assert.match(ui.text(), /Never send funds/);
+  const chain = ui.get("#chain");
+  chain.value = "solana";
+  chain.onchange();
+  assert.equal(ui.get("#addressHint").hidden, false);
+  assert.match(ui.get("#addressHint").textContent, /Never fund/);
+  await ui.send(null, "What should I do?", []);
+  assert.match(ui.text(), /Never send funds/);
+  chain.value = "avalanche";
+  chain.onchange();
+  ui.get("#evm").value = to;
+  ui.get("#evm").oninput();
+  await ui.send(null, "Read this address", []);
+  assert.doesNotMatch(ui.text(), /Never send funds/);
+});

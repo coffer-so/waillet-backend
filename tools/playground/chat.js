@@ -295,10 +295,12 @@ evm.oninput = () => {
 chain.onchange = () => {
   retireQuote?.("Network changed. Request a fresh quote.");
   const avalanche = chain.value === "avalanche";
-  evm.hidden = $("#addressHint").hidden = !avalanche;
+  evm.hidden = !avalanche;
+  $("#addressHint").hidden = false;
   if (avalanche && !evm.value.trim()) evm.value = demoAddress;
   prompts[2].textContent = avalanche ? "Demo · " + swapExample : "What is a Coffer pool?";
   evm.oninput();
+  if (!avalanche) $("#addressHint").textContent = "Temporary Solana wallet. Never fund it. Keys are discarded.";
 };
 chain.onchange();
 message.oninput = controls;
@@ -344,6 +346,9 @@ form.onsubmit = event => {
           ? "ETH is unsupported on this route. Try " + swapExample + "."
           : "No unsigned transaction was returned.";
         article.append(element("p", help, "hint"));
+      }
+      if (!plan && (data.chain === "solana" || isDemo(data.evm_address))) {
+        article.append(element("p", "Test wallet only. Never send funds to this address, even for gas.", "warning"));
       }
       showSuggestions(article, choices, data, turn);
       thread.scrollTop = thread.scrollHeight;
