@@ -58,6 +58,12 @@ services:
       DATABASE_URL: postgresql://waillet@localhost/waillet?host=/var/run/postgresql
       WAILLET_BIND: 0.0.0.0:8787
       WAILLET_METRICS_BIND: 0.0.0.0:9090
+      # Only native launches accept these two direct environment credentials.
+      # Compose reads them via a secret mount or the Keychain pipe instead.
+      OPENROUTER_API_KEY: ""
+      VENICE_API_KEY: ""
+      WAILLET_PROVIDER: "${WAILLET_PROVIDER:-}"
+      WAILLET_MODEL: "${WAILLET_MODEL:-}"
       WAILLET_OLLAMA_URL: http://host.docker.internal:11434/api/chat
       WAILLET_DAILY_TOKEN_LIMIT: ${WAILLET_DAILY_TOKEN_LIMIT:-1000000}
     volumes:

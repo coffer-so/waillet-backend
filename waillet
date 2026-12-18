@@ -1,0 +1,152 @@
+#!/bin/bash
+# Single-host launcher. Never put a provider credential into a shell variable.
+set -euo pipefail
+set +x
+cd "$(dirname "$0")"
+config="$HOME/.config/waillet"
+base=(docker compose -p waillet -f compose.yaml)
+compose=("${base[@]}")
+keychain=false
+telegram=false
+
+usage() {
+    cat <<'HELP'
+./waillet up [ollama|openrouter|venice] [MODEL]  Build and start the local stack
+./waillet status                                 Inspect Docker and API readiness
+./waillet smoke                                  One real model call, no transaction
+./waillet logs [api|db|telegram]                  Recent service events
+./waillet stop                                   Stop services and keep all data
+./waillet test                                   Native tests, lint and proofs
+HELP
+}
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+check_local_engine() {
+    local endpoint
+    if [[ -n "${DOCKER_CONTEXT:-}" || -z "${DOCKER_HOST:-}" ]]; then
+        endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+    else
+        endpoint="$DOCKER_HOST"
+    fi
+    [[ "$endpoint" == unix://* ]] || fail 'Use a local Docker Desktop context.'
+    docker info >/dev/null 2>&1 || fail 'Docker is not running. Start Docker Desktop first.'
+}
+
+start_ollama() {
+    local executable i
+    executable=$(command -v ollama) || fail 'Install Ollama on this Mac first.'
+    export OLLAMA_HOST=127.0.0.1:11434
+    if ! curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+        command -v launchctl >/dev/null || fail 'Start Ollama on localhost first.'
+        launchctl submit -l so.waillet.ollama -o /dev/null -e /dev/null -- \
+            /usr/bin/env HOME="$HOME" OLLAMA_HOST="$OLLAMA_HOST" OLLAMA_NO_CLOUD=1 \
+            OLLAMA_NOPRUNE=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_QUEUE=2 "$executable" serve
+        for i in {1..30}; do
+            if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then break; fi
+            sleep 1
+        done
+    fi
+    if ! ollama show "$WAILLET_MODEL" >/dev/null 2>&1; then ollama pull "$WAILLET_MODEL"; fi
+    ollama show "$WAILLET_MODEL" >/dev/null
+}
+
+select_provider() {
+    export WAILLET_PROVIDER="$1" WAILLET_MODEL="$2"
+    case "$1" in
+        ollama) WAILLET_MODEL=${2:-qwen3.5:4b-q4_K_M} ;;
+        openrouter) WAILLET_MODEL=${2:-deepseek/deepseek-v4.1-flash} ;;
+        venice) [[ -n "$2" ]] || fail 'Pass a Venice text model ID.' ;;
+        *) fail 'Unknown provider. Use ollama, openrouter or venice.' ;;
+    esac
+    [[ "$WAILLET_MODEL" =~ ^[[:alnum:]_~][[:alnum:]_.:/~+-]*$ ]] || fail 'Invalid model ID.'
+    if [[ "$1" == ollama ]]; then
+        start_ollama
+        return
+    fi
+    export WAILLET_KEY_PATH="$config/${1}_api_key"
+    if [[ -e "$WAILLET_KEY_PATH" ]]; then
+        [[ -f "$WAILLET_KEY_PATH" && ! -L "$WAILLET_KEY_PATH" && -O "$WAILLET_KEY_PATH" && -s "$WAILLET_KEY_PATH" ]] ||
+            fail "Invalid $1 credential file."
+        local mode
+        if [[ "$OSTYPE" == darwin* ]]; then mode=$(stat -f %Lp "$WAILLET_KEY_PATH")
+        else mode=$(stat -c %a "$WAILLET_KEY_PATH"); fi
+        [[ "$mode" == 600 || "$mode" == 400 ]] || fail "Set mode 600 on the $1 credential first."
+        if [[ "$1" == venice ]]; then export WAILLET_KEY_NAME=VENICE_API_KEY_FILE
+        else export WAILLET_KEY_NAME=OPENROUTER_API_KEY_FILE; fi
+        WAILLET_KEY_UID=$(id -u)
+        export WAILLET_KEY_UID
+        compose+=(-f compose.credential.yaml)
+    elif [[ "$1" == openrouter ]] && /usr/bin/security find-generic-password \
+            -a "$(id -un)" -s 'T3 Code OpenRouter' >/dev/null 2>&1; then
+        keychain=true
+        compose+=(-f compose.keychain.yaml)
+    else
+        fail "Missing $WAILLET_KEY_PATH. See README for credential setup."
+    fi
+}
+
+start_stack() {
+    if [[ -e "$config/telegram_token" || -e "$config/telegram_chat_id" ]]; then
+        [[ -s "$config/telegram_token" && -s "$config/telegram_chat_id" ]] ||
+            fail 'Both Telegram files are required. See README.'
+        telegram=true
+        WAILLET_BOT_UID=$(id -u)
+        export WAILLET_BOT_UID
+    fi
+    "${compose[@]}" config --quiet
+    "${compose[@]}" build api
+    "${compose[@]}" up -d --wait --wait-timeout 110 db
+    if "$keychain"; then
+        # The Docker client forwards stdin only. The reader is the Rust API,
+        # and a one-use FIFO avoids disk copies, argv and container environment.
+        "${compose[@]}" up -d --no-deps --force-recreate api
+        /usr/bin/security find-generic-password -a "$(id -un)" -s 'T3 Code OpenRouter' -w |
+            "${compose[@]}" exec -T api timeout 20 sh -ec '
+                p=/run/waillet-keys/provider
+                until test -p "$p"; do sleep 0.1; done
+                cat > "$p"
+                rm "$p"
+            ' || fail 'Keychain handoff failed. Re-run up or select ollama.'
+        "${compose[@]}" up -d --no-deps --no-recreate --wait --wait-timeout 70 api
+    elif [[ "$WAILLET_PROVIDER" != ollama ]]; then
+        # A rotated secret can have a new inode under the same source path.
+        "${compose[@]}" up -d --no-deps --force-recreate --wait --wait-timeout 70 api
+    else
+        "${compose[@]}" up -d --no-deps --wait --wait-timeout 70 api
+    fi
+    if "$telegram"; then
+        "${compose[@]}" --profile telegram up -d --wait --wait-timeout 110 --no-deps telegram
+    fi
+    status
+}
+
+status() {
+    "${base[@]}" --profile telegram ps
+    curl --noproxy '*' -fsS --max-time 4 -o /dev/null -w 'API readiness HTTP %{http_code}\n' http://127.0.0.1:8787/ready
+    "${base[@]}" exec -T api sh -ec 'printf "Configured provider %s, model %s\n" "${WAILLET_PROVIDER:-agent.toml}" "${WAILLET_MODEL:-agent.toml}"'
+}
+
+case "${1:-help}" in
+    up)
+        [[ $# -le 3 ]] || fail 'Too many arguments.'
+        check_local_engine
+        select_provider "${2:-ollama}" "${3:-}"
+        start_stack ;;
+    status) check_local_engine; status ;;
+    smoke) check_local_engine; "${base[@]}" exec -T api waillet-smoke ;;
+    logs)
+        case "${2:-api}" in api|db|telegram) ;; *) fail 'Unknown service.' ;; esac
+        check_local_engine
+        "${base[@]}" --profile telegram logs --tail 60 "${2:-api}" ;;
+    stop) check_local_engine; "${base[@]}" --profile telegram stop ;;
+    test)
+        python3 tests/launcher.py
+        ./server/check.sh
+        cargo test --locked --manifest-path server/Cargo.toml --example smoke
+        cargo fmt --manifest-path server/Cargo.toml --check
+        cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+        python3 proofs/check.py ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 1 ;;
+esac

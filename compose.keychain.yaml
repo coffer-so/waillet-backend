@@ -1,0 +1,15 @@
+# The macOS launcher streams a Keychain entry to the API's startup reader.
+# The pipe holds no persistent data. Re-run the launcher after a container restart.
+services:
+  api:
+    environment:
+      OPENROUTER_API_KEY_FILE: /run/waillet-keys/provider
+    tmpfs:
+      - /run/waillet-keys:rw,noexec,nosuid,nodev,size=64k,mode=0700,uid=10001,gid=10001
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        mkfifo /run/waillet-keys/provider
+        exec cwallet-backend

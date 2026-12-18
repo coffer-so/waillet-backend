@@ -1,0 +1,106 @@
+"""Offline CLI checks. Run with python3 tests/launcher.py."""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+LAUNCHER = Path(__file__).resolve().parents[1] / "waillet"
+STUB = r'''#!/bin/bash
+name=${0##*/}
+case "$* $WAILLET_MODEL $WAILLET_KEY_PATH $OPENROUTER_API_KEY $VENICE_API_KEY" in
+    *fixture-canary*) echo unsafe-credential-transport >> "$HOME/calls"; exit 91 ;;
+esac
+if [[ "$name" == docker && "$1" == context ]]; then echo "$ENDPOINT"; fi
+printf '%s %s | %s %s %s %s\n' "$name" "$*" "$WAILLET_PROVIDER" "$WAILLET_MODEL" \
+    "$WAILLET_KEY_NAME" "${WAILLET_KEY_PATH##*/}" >> "$HOME/calls"
+'''
+
+
+class Launcher(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.config = self.home / ".config/waillet"
+        self.config.mkdir(parents=True)
+        for name in ("dirname", "id", "stat"):
+            (self.home / name).symlink_to(shutil.which(name))
+        for name in ("docker", "curl", "ollama"):
+            cmd = self.home / name
+            cmd.write_text(STUB)
+            cmd.chmod(0o700)
+        # Keep the absolute macOS Keychain command unreachable even on regressions.
+        self.launcher = self.home / "waillet"
+        self.launcher.write_text(LAUNCHER.read_text().replace("/usr/bin/security", "forbidden"))
+        self.launcher.chmod(0o700)
+
+    def fixture(self, name, mode=0o600):
+        path = self.config / name
+        path.write_text("fixture-canary\n")
+        path.chmod(mode)
+
+    def invoke(self, *args, error=None, **extra):
+        trace = self.home / "calls"
+        trace.write_text("")
+        env = dict(PATH=str(self.home), HOME=str(self.home), ENDPOINT="unix:///fixture.sock")
+        result = subprocess.run([self.launcher, *args], env={**env, **extra}, timeout=5,
+                                text=True, capture_output=True)
+        calls = trace.read_text()
+        self.assertNotIn("fixture-canary", result.stdout + result.stderr + calls)
+        self.assertNotIn("unsafe-credential-transport", calls)
+        if error is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            self.assertNotIn("docker compose", calls)
+        return calls
+
+    def test_local_default(self):
+        calls = self.invoke("up")
+        self.assertIn("ollama show qwen3.5:4b-q4_K_M", calls)
+        self.assertIn("build api | ollama qwen3.5:4b-q4_K_M", calls)
+        self.assertNotIn("compose.credential.yaml", calls)
+        self.assertNotIn("no-deps telegram", calls)
+        self.assertIn("http://127.0.0.1:8787/ready", calls)
+
+    def test_file_profiles_and_optional_bot(self):
+        for provider, model in [("openrouter", "family/model"), ("venice", "model")]:
+            with self.subTest(provider=provider):
+                self.fixture(provider + "_api_key")
+                if provider == "venice":
+                    self.fixture("telegram_token")
+                    self.fixture("telegram_chat_id")
+                calls = self.invoke("up", provider, model)
+                self.assertIn("compose.credential.yaml build api", calls)
+                self.assertIn(f"{provider} {model} {provider.upper()}_API_KEY_FILE "
+                              f"{provider}_api_key", calls)
+                self.assertIn("--force-recreate", calls)
+                self.assertNotIn("compose.keychain.yaml", calls)
+                self.assertEqual("no-deps telegram" in calls, provider == "venice")
+
+    def test_invalid_inputs_before_build(self):
+        self.invoke("up", "ollama", "-flag", error="Invalid model")
+        self.invoke("up", "unknown", error="Unknown provider")
+        self.invoke("up", "venice", error="model ID")
+        self.invoke("up", "venice", "model", error="Missing")
+        self.fixture("venice_api_key", 0o644)
+        self.invoke("up", "venice", "model", error="mode 600")
+        self.fixture("telegram_token")
+        self.invoke("up", error="Both Telegram files")
+
+    def test_remote_docker_refused(self):
+        self.invoke("up", DOCKER_HOST="tcp://example.invalid", error="local Docker")
+        self.invoke("up", DOCKER_HOST="unix:///local", DOCKER_CONTEXT="remote",
+                    ENDPOINT="ssh://example.invalid", error="local Docker")
+
+    def test_stop_keeps_data(self):
+        calls = self.invoke("stop")
+        self.assertIn("--profile telegram stop", calls)
+        for op in (" down", " -v ", "--volumes", " rm "):
+            self.assertNotIn(op, calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

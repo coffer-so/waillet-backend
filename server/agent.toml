@@ -1,5 +1,5 @@
-# Select one provider and restart the service. Secrets stay in environment variables.
-# ollama, openai, anthropic, openrouter, xai, gemini, compatible
+# Select one provider and restart the service. Use the launcher for file or Keychain credentials.
+# ollama, openai, anthropic, openrouter, venice, xai, gemini, compatible
 provider = "ollama"
 model = "qwen3.5:4b-q4_K_M"
 # For compatible only, specify the complete HTTPS Chat Completions URL.
