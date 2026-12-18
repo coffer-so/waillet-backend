@@ -1,0 +1,148 @@
+# Coffer
+/ Coffer is a Solana automated market maker for multi-token indexes. One pool shares inventory across its pairs. Ten assets give 45 distinct two-asset combinations, with a single fungible LP mint representing ownership.
+/overview/core-concepts The LMMM prices trades using virtual balances and asset weights. A change to one shared reserve affects several pairs. The pool can provide greater local depth than an unconcentrated pool holding the same inventory.
+/overview/pool-tokens A Solana mint identifies the asset. Two tokens may display the same ticker. The mint's decimals determine raw units, and its owning program determines which transfer instructions and extensions apply.
+/overview/weights Relative weights and virtual balances determine the marginal exchange rate. The weight is a pricing parameter. The market value of a held asset can drift away from its starting percentage as trades occur.
+/overview/virtual-liquidity Virtual balances set pricing depth. Concentrating liquidity can reduce impact near the current price while narrowing the tradable range. Only actual inventory can be paid out to a trader.
+/overview/price-ranges A range edge reflects a limit on spendable inventory. When the pool runs out of the requested output asset, a trade in that direction cannot continue at the old curve. Trading and manager updates can move displayed boundaries.
+/overview/lp-token Each pool issues its own fungible LP token. Deposits create shares and redemptions burn them. Transferring shares transfers the corresponding claim on pool assets. LP transfer fees can reduce the amount received.
+/overview/range-management A designated range manager can change weights and virtual balances subject to pool limits. This changes pricing exposure without moving real reserves. Automation also needs an active service and signed updates.
+/overview/pool-creation The creator becomes the pool administrator and sets the assets, initial weights, virtual depth, fees and LP mint details. Pool creation, initial funding and app registration are distinct steps. Swaps may begin paused.
+/for-lps/adding-liquidity In a proportional join, required token amounts reflect the pool's current composition. A single-token join first converts part of the input. Entry fees and rounding affect the net LP amount.
+/for-lps/how-yield-is-generated The LP portion of swap fees accumulates in pool-owned assets. Its value is reflected in the claim per LP token. Annualized estimates extrapolate activity and can change. Campaign incentives are separate.
+/for-lps/removing-liquidity Redemption burns shares for the current mixture of reserve tokens. Trading since entry may have changed the quantities. Exit fees, minimum remaining supply and withdrawal controls can limit redemption.
+/for-lps/tracking-pool-activity An LP's underlying exposure depends on share ownership and current pool inventory. A pool's total trading volume and the value attributable to one wallet measure different things.
+/for-traders/fees A base swap charge comes from the input token. The LP portion stays in pool reserves. Creator and treasury claims are separate. Dynamic charges can apply during concentrated selling, so the base rate alone can understate cost.
+/for-traders/price-impact-and-slippage Price impact measures the effect of this trade on the curve. Slippage tolerance sets an execution bound if conditions change. In SDK fields using hundredths of a basis point, 5000 means 0.5 percent.
+/for-traders/swapping An exact-input swap needs distinct supported mints, an open trading window and enough spendable output. Pool flags, token restrictions and hooks can prevent execution. Review the minimum net output after fees.
+/rewards/coffer-xp Trading, liquidity provision and eligible referrals can generate off-chain XP. XP records points and carries no guaranteed token allocation or redemption value. Indexing can delay updates.
+/rewards/referral-program Referral bonuses depend on a qualifying relationship and eligible activity by the referred account. Timing and referral eligibility affect credits.
+/rewards/boosts Boost campaigns distribute additional rewards to eligible liquidity providers. The indicated rate can vary with qualifying liquidity. Accrued rewards and amounts available for immediate claim can differ.
+/safety/risks Trading changes an LP's exposure. Price divergence can leave an LP worse off than simply holding the assets. Administrator permissions, manager updates, mint authorities and transfer restrictions also affect risk.
+/safety/pool-controls Pool and token switches can halt specific actions. Review administrator privileges, locked settings, active restrictions, custom hooks and emergency powers before assuming a swap or withdrawal is available.
+/technical/smart-contracts The network and pool version determine which program interface matches an existing pool. Exact-input swaps enforce a minimum amount credited to the trader after applicable transfer fees. Liquidity instructions separately handle joins and exits.
+/technical/math The weighted curve uses raw virtual balances. Decimal conversion is needed for human-readable spot prices. Real reserves constrain payout, and LP-owned surge fees can be accounted for outside tradable reserves.
+/technical/pool-parameters A pool fixes the order of 2 to 10 distinct mints. Each weight is at least 1 percent and the sum is 100 percent, or 10000 basis points. Starting LP supply and virtual balances are separate parameters.
+/technical/single-token-deposit A zap swaps part of one asset into the remaining required assets and joins proportionally in the same transaction. Account setup may be separate. Quoted allocation, minimum LP output and expiry constrain execution.
+/integration/api-reference The public API at api.coffer.so exposes pool discovery, history, charts, rewards and quotes. Discovery uses indexed data. Quotes also consult chain state. Addresses are base58 and raw token amounts are integer strings. Pool fee percentages and history basis points have different scales.
+/integration/swap-routing Routing can split a direct mint pair across pools. A route quote uses raw input quantity. Comparing human prices requires each token's decimals. Execution must preserve the user's minimum output.
+/integration/boosts Pool boost listings describe campaigns. Wallet-specific reward reads distinguish earnings from claimable amounts. A successful read does not submit a claim.
+/sdk The TypeScript package @coffer_so/sdk provides pool clients for reading state, quoting and building Solana transactions. Configure the matching network and program deployment. Refresh the snapshot before quoting and inspect the SDK result before building.
+/sdk/reference The public SDK reference groups client methods, exports, parameter types and return values by task. Check the installed package version before relying on an example signature.
+/sdk/reference/pool CofferPoolClient.sync refreshes the pool snapshot. quoteSwap estimates a trade against the loaded state. Recheck fee and slippage assumptions before submitting a transaction built from cached data.
+/sdk/reference/transactions PoolFactoryClient supports pool creation. Transaction builders prepare unsigned instructions for swaps and liquidity operations. A layout change can require refreshing the client state before rebuilding.
+/sdk/reference/deposits PlannedZapClient prepares single-asset joins from a quoted plan. The wallet needs the relevant token accounts, a valid plan and a lower bound on LP tokens received.
+/sdk/reference/fees Fee readers distinguish reserve-token trading income from charges withheld in LP units. Effective supply matters when converting an LP amount into pool ownership.
+/sdk/reference/rewards Campaign state establishes who can earn rewards. A claim transaction requires the beneficiary's signature. Estimated earnings may differ from the payable balance.
+/sdk/reference/backend CofferBackendClient exposes public pool lists, activity and reward queries. Wallet-specific management operations can require an authenticated session. Check the ok branch of SdkResult before accessing data.
+/sdk/reference/accounts Account decoding requires the matching deployment and layout. Events describe activity at execution time. Each amount must be interpreted using its corresponding mint decimals.
+/sdk/reference/math Math helpers calculate liquidity and quote outputs using supplied state. Use cluster time when the applicable fees depend on a time window. Integer rounding matters for small deposits.
+/sdk/reference/utils Utility functions derive public addresses and inspect mint metadata and transfer support. Unsupported extensions can preclude a transaction even when the asset appears in a wallet.
+/sdk/reference/config Configuration ties an SDK client to a network, compatible programs and known assets. SDK errors expose a failure branch that callers must handle separately.
+/sdk/reference/governance Administrative methods prepare operations for authorized roles. Pool and protocol authorities have different powers and the program verifies the authority on chain.
+/sdk/reference/contracts Deployment-specific TypeScript definitions describe program accounts, events and instructions. Match the interface to the deployed program before decoding an account or assembling an instruction.
+/sdk/reference/modules The package root exports common SDK clients. Compiled module paths and exports depend on the package release.
+/mcp Coffer MCP provides structured tools for pool discovery, quotes, wallet reads and proposed app actions. Any spending requires a separate wallet review and signature.
+/mcp/getting-started A compatible MCP client can discover public Coffer tools from the hosted server. Pool discovery and public wallet queries need only public identifiers.
+/mcp/tools Public tools cover pools, token lookup, swap estimates and wallet positions. Navigation and proposed app actions have separate interfaces. A quote result carries no transaction signature.
+/mcp/safety The MCP service has no signing authority over the wallet. A prepared action is reviewed in the app, where the wallet owner checks network, assets, amounts and spending limits before deciding whether to sign.
+# Meteora
+/core-products/dlmm/what-is-dlmm Meteora DLMM on Solana places liquidity in discrete price bins. Swaps use the active bin at its price, then cross into further bins as inventory runs out. Bin spacing determines how much the price changes across bins.
+/core-products/dlmm/strategies-and-use-cases Spot distributes liquidity across a range, Curve places more near the active price and Bid Ask emphasizes the edges. Distribution affects how often capital trades as price moves.
+/core-products/dlmm/liquidity-mining Trading fees come from swaps. Liquidity mining distributes separate reward tokens under the pool's incentive conditions. A quoted reward rate can change as active liquidity changes.
+/core-products/dlmm/limit-order Liquidity can be positioned on one side of the current price to exchange an asset when the market reaches a bin. Partial fills and subsequent price movement affect the result.
+/core-products/dlmm-pro/ticks-and-liquidity DLMM Pro expresses liquidity using ticks. Position boundaries control where deposited capital participates in trades.
+/core-products/damm-v2/what-is-damm-v2 DAMM v2 supports configurable Solana liquidity pools. Price boundaries, fee settings and activation rules affect a provider's exposure and the trading conditions.
+/core-products/damm-v2/nft-positions A position NFT represents the rights over an individual DAMM v2 liquidity position. Control of that token is relevant to fee claims and liquidity management.
+/core-products/damm-v2/fees/dynamic-fees The dynamic component of trading costs responds to volatility. A pool can also have a base fee schedule, so users need the applicable fee at swap time.
+/core-products/dbc/what-is-dbc A Dynamic Bonding Curve sets how a newly launched token trades before migration. Launch parameters determine the curve and transition into a liquidity pool.
+/core-products/dbc/migration-and-liquidity Migration moves launch liquidity into the configured destination pool after the bonding curve satisfies its conditions. Allocation and lock settings govern the resulting liquidity.
+/helper-products/alpha-vault/what-is-alpha-vault Alpha Vault aggregates eligible deposits for early participation in a token launch. Access rules and the vault's acquisition terms determine allocations.
+/user-guides/staying-safe-on-meteora Risk indicators help identify unusual tokens. Mint controls, transfer restrictions and the distribution of holdings can affect whether a token can be sold.
+# Jupiter
+/docs/swap/index Jupiter aggregates Solana liquidity across trading venues. Swap API V2 offers a managed order and execution path or a build path for constructing a custom transaction.
+/docs/swap/order-and-execute The order endpoint returns a quote and, when a taker is specified, an unsigned transaction. Managed execution pairs the signed transaction with its request identifier. A quote alone moves no tokens.
+/docs/swap/build/index The build endpoint returns components for a custom Solana transaction. Integration code is responsible for combining instructions, obtaining signatures and submitting the result.
+/docs/tokens/index Token metadata lookup is based on Solana mints. A matching name or symbol alone cannot establish which token a user owns.
+/docs/price/index Price API V3 returns USD estimates by mint. Liquidity and trading activity affect whether a price is available. A missing mint in the response indicates unknown pricing.
+/docs/lend/index Jupiter Lend offers Earn deposits and collateralized Borrow positions on Solana. The products use different accounting. An Earn balance is distinct from collateral supporting a debt position.
+/docs/lend/architecture Jupiter Lend connects its products through a shared liquidity layer. Available liquidity and borrowing demand influence lending conditions.
+/docs/lend/borrow/repay Repayment reduces outstanding debt in the selected Borrow position. Withdrawing collateral is a separate operation and must leave the position within its borrowing limits.
+/docs/lend/borrow/liquidation A collateral price decline or an increase in debt can push the position beyond the vault's liquidation threshold. Risk depends on the chosen collateral and debt assets.
+/docs/api-reference/lend/earn/deposit The Earn deposit endpoint prepares a transaction for supplying the underlying asset. The resulting shares track ownership of the lending deposit.
+/docs/api-reference/lend/earn/redeem Redeeming a specified number of Earn shares returns underlying assets according to the exchange rate. A withdrawal by asset amount and redemption by share amount have different inputs.
+/docs/trigger/index A trigger order specifies conditions for a future trade. A price condition does not guarantee immediate execution when available liquidity is insufficient.
+/docs/trigger/dca Dollar-cost averaging divides an allocation into scheduled trades. Each execution can have a different fill price.
+/docs/perps/position-account A perpetual futures position tracks exposure, collateral and direction. Position size can exceed collateral, magnifying the effect of price moves on the remaining margin.
+/docs/transaction/submit Transaction submission operates on signed Solana transactions. A returned signature still needs a confirmation check before treating the trade as final.
+# Kamino
+/products/borrow/index Kamino Lend separates Solana lending into markets with reserves and collateral rules. A wallet can have different lending obligations across markets. Balances in one market do not automatically back loans in another.
+/products/borrow/concepts Loan-to-value compares outstanding borrowing with collateral value. Borrow capacity and liquidation limits use asset-specific risk parameters. Interest and changing oracle prices can raise effective leverage.
+/products/borrow/liquidations A position becomes eligible for liquidation when it breaches the risk limit. A liquidator repays debt in exchange for collateral plus the applicable incentive.
+/products/borrow/supplying Depositors supply an underlying asset to a lending reserve. Borrowing demand and utilization influence the interest earned. Available reserve liquidity affects immediate withdrawals.
+/products/borrow/fixed-rates A fixed-rate loan specifies terms for an agreed period. Check maturity and repayment conditions independently of the current variable borrowing rate.
+/products/lending-vaults/how-it-works A lending vault allocates deposited assets among eligible reserves. Vault shares represent a proportional claim. Withdrawing depends on idle assets and the liquidity available from the underlying allocations.
+/products/lending-vaults/curators Curators configure a vault's reserve selection and allocation limits. Different vaults accepting the same asset can carry different counterparty and market risks.
+/products/multiply/how-it-works Multiply combines collateral and borrowing to increase exposure. The position's net return depends on asset performance and borrowing costs, and the added debt introduces liquidation risk.
+/products/liquidity/index Kamino liquidity vaults automate concentrated liquidity management. Depositors obtain a claim on a managed strategy whose allocation can change during rebalancing.
+/learn/borrow/managing-a-loan Repaying part of a loan or adding eligible collateral can improve the risk buffer. Removing collateral reduces that buffer while debt remains outstanding.
+/learn/lend/risks Lending exposes users to liquidity constraints, smart contract failures and potential bad debt. Incentives can expire independently of the underlying interest rate.
+/security/oracles Oracle prices feed collateral and debt valuations. Stale or unreliable market data can affect which operations are allowed.
+# Raydium
+/products/amm-v4/overview Raydium AMM v4 is a Solana constant-product pool design. Its account layout differs from CPMM. Integrators need the correct program and account set for the selected pool.
+/products/cpmm/overview CPMM is Raydium's constant-product implementation for full-range liquidity. A fungible LP token represents the depositor's share. Support for Token-2022 depends on enabled mint extensions.
+/products/clmm/overview Raydium CLMM allows liquidity providers to choose a price interval. The position participates in trading when price lies within its interval. Narrower ranges increase capital concentration and the chance of leaving the active range.
+/products/clmm/ticks-and-positions Positions use lower and upper ticks aligned with pool spacing. A position NFT identifies ownership. Different ranges in the same pool can accrue different fees.
+/products/launchlab/bonding-curve LaunchLab prices new tokens on a bonding curve before graduation into a liquidity pool. The launch parameters govern the transition.
+/products/routing/overview A swap route may combine pools or intermediary assets. Fees can apply to each leg. The minimum accepted output constrains the final trade result.
+/algorithms/constant-product With constant-product pricing, buying more of an asset raises its marginal cost as the output reserve falls. Larger orders relative to reserves generally experience more price impact.
+/algorithms/impermanent-loss Impermanent loss compares the liquidity position against holding its starting assets. Changing relative prices rebalance the pool's inventory, and accrued fees may be smaller than the difference.
+/algorithms/token-2022-transfer-fees An SPL Token-2022 transfer charge can reduce the input received by a pool and the output credited to the wallet. Quote comparisons should use net amounts.
+/user-flows/burn-and-earn Burn and Earn lets providers permanently lock qualifying liquidity while retaining rights to claim fees. Locked principal cannot be withdrawn like an ordinary LP position.
+# Orca
+/liquidity/overview Orca Whirlpools provide concentrated liquidity on Solana. A liquidity provider selects a price range for each position. Capital earns swap fees when trades pass through its active range.
+/liquidity/concepts/liquidity-ranges A narrow range concentrates liquidity near a target price. Outside the range, a position can hold only one asset and stops earning trading fees until the price returns.
+/liquidity/concepts/impermanent-loss A liquidity provider's token mix changes as traders move the price. Comparing the position with holding the original assets reveals divergence loss even when the position earned fees.
+/liquidity/manage/harvest Harvesting collects accrued trading fees and eligible incentive rewards without necessarily closing the position.
+/liquidity/manage/close Closing a position involves withdrawing remaining liquidity and collecting outstanding fees and rewards. A partial withdrawal can leave the position open.
+/developers/architecture/tokenized-positions The token representing a Whirlpool position conveys control over that position. Losing or transferring it can change who may withdraw the underlying liquidity.
+/developers/architecture/tick-arrays Tick arrays group price boundaries in Solana accounts. A swap crossing multiple intervals may require multiple tick-array accounts.
+/developers/architecture/whirlpool-fees Pool configuration determines fee behavior. Adaptive fee pools can adjust trading costs with volatility. The current quote is more useful than assuming a fixed historical rate.
+/trade/slippage A swap's slippage tolerance limits deterioration from the quoted exchange. A tighter limit can cause failure when the available price changes.
+/vaults/overview A managed vault groups deposits into a liquidity strategy. Its share accounting and withdrawal flow differ from a manually managed Whirlpool position.
+# Aave
+/docs/aave-v3/overview Aave V3 is a non-custodial lending protocol. On Avalanche C-Chain, assets belong to that deployment's market. Collateral settings, rates and liquidity are specific to each reserve.
+/docs/aave-v3/markets/supply Supplying deposits an asset into a reserve and issues interest-bearing aTokens. ERC-20 spending permission can require a separate approval. Being supplied and being enabled as collateral are separate states.
+/docs/aave-v3/markets/borrow Borrowing creates a debt balance. The permitted amount depends on eligible collateral, current debt, available liquidity and reserve restrictions. Interest increases the amount owed over time.
+/docs/aave-v3/markets/repay Repaying the borrowed asset reduces the debt token balance. A full repayment must cover interest accrued through execution. Repayment can restore room to withdraw collateral.
+/docs/aave-v3/markets/withdraw A withdrawal exchanges aTokens for the underlying asset. Available liquidity and collateral requirements both constrain what can be withdrawn while a loan is open.
+/docs/aave-v3/markets/health-factor Health factor compares collateral value weighted by liquidation thresholds with outstanding debt. Below 1 the account is eligible for liquidation. With no debt a finite health factor is unnecessary.
+/docs/aave-v3/markets/advanced Efficiency mode can change borrowing parameters for correlated assets. Isolation mode restricts eligible debts and imposes a debt ceiling.
+/docs/aave-v3/smart-contracts/pool The Pool contract exposes supply, withdraw, borrow and repay. getUserAccountData aggregates collateral, debt, borrowing capacity, risk thresholds and health factor for one market.
+/docs/aave-v3/smart-contracts/wrapped-token-gateway A wrapped native token gateway can bridge between the network's gas asset and a wrapped reserve asset. On Avalanche, AVAX and the ERC-20 WAVAX are separate wallet balances.
+/docs/aave-v3/guides/flash-loans A flash loan releases funds and checks repayment or permitted debt creation within one transaction. If settlement requirements fail, the operation reverts.
+# Uniswap
+/docs/protocols/v3/deployments/v3-avalanche-deployments Uniswap V3 runs on Avalanche C-Chain. Its deployment registry lists the factory, routers, quoter and position manager. Confirm the network-specific deployment before interpreting a proposed call.
+/docs/protocols/v3/concepts/architecture The V3 factory creates pools identified by a token pair and fee tier. Core pools handle swaps and liquidity accounting. Periphery contracts simplify routing and NFT position management.
+/docs/protocols/v3/concepts/price-oracles V3 pools retain cumulative observations. Differences between observations over a chosen interval can be used to calculate a time-weighted average tick.
+/docs/protocols/v3/concepts/unsupported-tokens Transfer-fee tokens can violate V3 router assumptions about received amounts. Rebasing can expose liquidity providers to balance changes that ordinary pool accounting does not offset.
+/docs/protocols/v3/guides/managing-liquidity/mint-a-position A liquidity position selects a token pair, fee tier and lower and upper ticks. The position manager issues an NFT. Merely owning an NFT does not prove that the position has active liquidity.
+/docs/protocols/v3/guides/managing-liquidity/collect-fees The position manager's collect call sends owed token amounts to a recipient. Fee collection does not require surrendering the entire liquidity position.
+/docs/protocols/v3/guides/managing-liquidity/decrease-liquidity Decreasing liquidity updates the position's claim on underlying tokens. A separate collection step transfers owed amounts to the recipient.
+/docs/protocols/v3/guides/swapping/single-hop-swapping A single-hop exact-input swap sets the amount spent and minimum output. An exact-output swap specifies the amount desired and an input ceiling. Fee tier selects the pool.
+/docs/sdks/v3/guides/swapping/quoting A Quoter simulates a swap against current pool state. A later trade can execute at a different price if liquidity or price changes.
+# BENQI
+/benqi-markets/overview BENQI Markets supports lending and collateralized borrowing on Avalanche. Each market has its own eligible assets, available liquidity and borrowing parameters.
+/benqi-markets/health-and-liquidations BENQI health below 1 permits liquidation. Falling collateral value or rising debt can reduce health. A close factor limits the debt repaid in one liquidation.
+/benqi-markets/protocol-parameters The collateral factor limits borrowing against an asset. The reserve factor determines what fraction of interest is retained by the protocol.
+# Pangolin
+/developers/contracts-and-integration-reference/avalanche-v2 Pangolin V2 on Avalanche has distinct factory, router and farming contracts. The deployment reference separates testnet from mainnet. Transferring funds directly to a router does not perform a swap.
+/pangolin-overview/audits/pangolin-v2 Pangolin publishes V2 audit references separately from its newer pool designs. A review of one deployment does not establish safety for another version.
+# Pharaoh
+/pages/concentrated-liquidity Pharaoh V3 is a concentrated liquidity exchange on Avalanche. Providers select price ranges for active liquidity. Concentrating depth around the traded price can reduce slippage, while a position outside the active price stops participating in swaps.
+# Jupiter
+/docs/swap/advanced/slippage Slippage is the change between a quoted price and the price available at execution. Jupiter's real-time estimator uses market conditions to choose a tolerance. For an exact-input swap, a lower minimum output accepts more adverse movement. An overly tight tolerance increases the risk of transaction failure.
+# Aave
+/docs/aave-v3/concepts/reserve An Aave reserve tracks one underlying asset within a market. The reserve configuration governs collateral eligibility, supply and borrowing limits, and whether certain operations are paused.
+/docs/aave-v3/concepts/liquidity-pool Suppliers and borrowers interact through a shared liquidity pool. A borrow uses the portion of a reserve still available for lending. Utilization changes as deposits, repayments, withdrawals and loans change.
+/docs/aave-v3/concepts/incentives Incentive programs can pay separate reward assets to eligible suppliers and borrowers. Reward claims are distinct from interest credited to aToken balances.

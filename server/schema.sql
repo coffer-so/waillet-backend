@@ -35,8 +35,21 @@ CREATE TABLE IF NOT EXISTS model_usage (
     reserved_tokens bigint NOT NULL CHECK (reserved_tokens >= 0)
 );
 
--- The public FAQ has its own rolling window. Admission keeps at most 50 rows.
-CREATE TABLE IF NOT EXISTS faq_admissions (
-    ip_hash bytea PRIMARY KEY CHECK (octet_length(ip_hash) = 32),
-    admitted_at timestamptz NOT NULL
+-- Rolling 5 second / minute / hour quotas count every accepted FAQ call.
+CREATE TABLE IF NOT EXISTS faq_events (
+    ip_hash bytea NOT NULL CHECK (octet_length(ip_hash) = 32),
+    admitted_at timestamptz NOT NULL,
+    PRIMARY KEY (ip_hash, admitted_at)
 );
+CREATE INDEX IF NOT EXISTS faq_expiry ON faq_events (admitted_at);
+
+-- Preserve the prior release's live 60-second entries across upgrades.
+DO $$
+BEGIN
+    IF to_regclass('faq_admissions') IS NOT NULL THEN
+        WITH migrated AS (DELETE FROM faq_admissions RETURNING ip_hash, admitted_at)
+        INSERT INTO faq_events (ip_hash, admitted_at)
+            SELECT ip_hash, admitted_at FROM migrated WHERE admitted_at > now() - interval '60 seconds'
+            ON CONFLICT DO NOTHING;
+    END IF;
+END $$;

@@ -87,6 +87,10 @@ server {
         limit_except POST OPTIONS { deny all; }
         # Isolate flood protection from authenticated API traffic. Rust applies
         # the rolling FAQ quotas after handling preflight.
+        client_max_body_size 8192;
+        # Only the application knows the remaining quota interval.
+        limit_conn_status 503;
+        limit_req_status 503;
         limit_req zone=waillet_faq burst=8 nodelay;
         limit_conn waillet_faq_conn 4;
         # Override the entire server-level header list. Pass no session data.

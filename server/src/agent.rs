@@ -182,27 +182,47 @@ impl Services {
         ))
     }
 
-    async fn quotes(&self, q: Quote<'_>) -> String {
+    pub(super) async fn quote_card(
+        &self,
+        text: &str,
+        evm: Option<&str>,
+    ) -> Option<(String, Value)> {
+        if evm.is_some() {
+            return None;
+        }
+        let words = text.split_whitespace().collect::<Vec<_>>();
+        let first = words.first()?;
+        if !first.eq_ignore_ascii_case("quote") && !first.eq_ignore_ascii_case("swap") {
+            return None;
+        }
+        Some(self.quotes(quote_request(&words).ok()?).await)
+    }
+
+    async fn quotes(&self, q: Quote<'_>) -> (String, Value) {
         let (a, b) = tokio::join!(self.coffer(&q), self.jupiter(&q));
-        let show = |quote: Result<(u64, u64)>, kind| match quote {
-            Ok((out, min)) if min <= out => format!(
-                "{} {} (min {})",
-                human(out, q.out_dec),
-                q.output,
-                human(min, q.out_dec)
-            ),
+        let mut routes = vec![];
+        let mut show = |quote: Result<(u64, u64)>, kind, protocol| match quote {
+            Ok((out, min)) if min <= out => {
+                let expected = human(out, q.out_dec);
+                let minimum = human(min, q.out_dec);
+                routes.push(json!({"protocol":protocol,"expected":expected,"minimum":minimum}));
+                format!("{expected} {} (min {minimum})", q.output)
+            }
             _ => {
                 self.monitor.fault(kind);
                 "unavailable".into()
             }
         };
-        format!(
-            "Mainnet · {} · {} {}\nCoffer — {}\nJupiter — {}",
-            "quote only",
+        let answer = format!(
+            "Mainnet · quote only · {} {}\nCoffer — {}\nJupiter — {}",
             q.amount,
             q.input,
-            show(a, "mcp"),
-            show(b, "jupiter")
+            show(a, "mcp", "coffer"),
+            show(b, "jupiter", "jupiter")
+        );
+        (
+            answer,
+            json!({"type":"quotes","input":q.input,"output":q.output,"amount":q.amount,"slippageBps":50,"routes":routes}),
         )
     }
 
@@ -222,13 +242,29 @@ impl Services {
     async fn explain(&self, text: &str, history: &History, fresh: &Value) -> Result<String> {
         let mut context = fresh.clone();
         context["question"] = json!(text);
+        context["documentation"] = crate::reference::retrieve(text, false);
+        let metrics = crate::observations::pools(self, text, false).await;
+        context["poolReport"] = crate::observations::scope(&metrics);
         if context["network"] == "solana" {
             context["protocolReference"] = json!(knowledge(text));
         } else {
             context["protocolReference"] = json!([]);
         }
-        self.complete(history, context, include_str!("../knowledge/guide.txt"))
-            .await
+        let rich = context.as_object_mut().and_then(|o| o.remove("cards")) == Some(json!(true));
+        let answer = self
+            .complete(
+                history,
+                context,
+                if rich {
+                    crate::cards::GUIDE
+                } else {
+                    include_str!("../knowledge/guide.txt")
+                },
+            )
+            .await?;
+        Ok(crate::observations::with_metrics(
+            text, &answer, &metrics, 1800,
+        ))
     }
 
     #[cfg(test)]
@@ -349,11 +385,23 @@ impl Services {
                 if let Ok(request) = transfer_request(&words) {
                     match self.transfer(owner, &request).await {
                         Ok(plan) => {
+                            let mut plan = json!(plan);
+                            // The old extension can decode only a single legacy instruction.
+                            if plan["program"] == "token2022" || plan["createDestination"] == true {
+                                return Ok((
+                                    "This transfer requires a wallet with UI v1 support.".into(),
+                                    None,
+                                    None,
+                                ));
+                            }
+                            for key in ["program", "createDestination", "rent"] {
+                                plan.as_object_mut().unwrap().remove(key);
+                            }
                             return Ok((
                                 "Review the mainnet transfer before signing.".into(),
                                 Some(json!(plan)),
                                 None,
-                            ))
+                            ));
                         }
                         Err(Failure::Invalid) => help.into(),
                         Err(e) => return Err(e),
@@ -391,7 +439,7 @@ impl Services {
             "pools" if words.len() == 2 => self.search_pools(words[1]).await?,
             "pools" => "Use Pools <ticker or mint> to check for exact matches.".into(),
             "quote" | "swap" => match quote_request(&words) {
-                Ok(q) => self.quotes(q).await,
+                Ok(q) => self.quotes(q).await.0,
                 Err(_) => "Try Quote 0.1 SOL to USDC. Quotes do not submit trades.".into(),
             },
             "balance" | "balances" if words.len() == 1 => self.balance_summary(owner).await?,

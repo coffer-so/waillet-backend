@@ -1,0 +1,48 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "С возвращением! Оценка баланса пока недоступна.",
+  "plan": null,
+  "action": null,
+  "suggestions": [],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000011",
+    "chain": "avalanche",
+    "account": "0x1111111111111111111111111111111111111111",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "portfolio",
+        "coverage": "unavailable",
+        "tokens": [],
+        "knownUsd": null,
+        "unpriced": 0,
+        "totalUsd": null
+      },
+      {
+        "type": "positions",
+        "sources": {
+          "aave": null,
+          "uniswapNfts": null
+        }
+      },
+      {
+        "type": "priceChanges",
+        "periodHours": 24,
+        "items": []
+      },
+      {
+        "type": "opportunities",
+        "source": "defillama",
+        "asOf": null,
+        "items": []
+      }
+    ]
+  },
+  "event": "wallet_open",
+  "storageVersion": 1
+}

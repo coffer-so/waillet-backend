@@ -4,18 +4,29 @@ mod advice;
 mod agent;
 mod auth;
 mod avalanche;
+mod cards;
 mod chain;
+mod changes;
+mod dashboard;
+mod discovery;
 mod faq;
 mod faq_knowledge;
 mod faq_limit;
 mod guard;
+mod market_facts;
 mod model;
 pub mod monitor;
+mod observations;
 mod portfolio;
+mod prices;
+mod reference;
 mod rpc_config;
 mod session;
+mod stakes;
 mod upstream;
 mod usage;
+mod welcome;
+mod yields;
 
 use auth::{Identity, Proof, Store};
 use axum::{
@@ -47,6 +58,8 @@ enum Failure {
     Invalid,
     Unauthorized,
     Busy,
+    Cooldown,
+    Retry(u32),
     Conflict,
     Provider,
     Timeout,
@@ -58,7 +71,7 @@ impl IntoResponse for Failure {
         let status = match self {
             Self::Invalid => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::Busy => StatusCode::TOO_MANY_REQUESTS,
+            Self::Busy | Self::Cooldown | Self::Retry(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Provider => StatusCode::BAD_GATEWAY,
             Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -66,14 +79,26 @@ impl IntoResponse for Failure {
         };
         let mut response = (status, Json(json!({"error":status.as_u16()}))).into_response();
         if status == StatusCode::TOO_MANY_REQUESTS {
+            let seconds = match self {
+                Self::Retry(secs) => secs,
+                Self::Cooldown => 10,
+                _ => 60,
+            };
             response
                 .headers_mut()
-                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+                .insert(header::RETRY_AFTER, seconds.into());
         }
         response
     }
 }
 type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ChatRequest {
+    Message(Question),
+    Open(welcome::Open),
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,6 +107,8 @@ struct Question {
     session: Uuid,
     chain: Option<String>,
     evm_address: Option<String>,
+    #[serde(rename = "uiVersion")]
+    ui_version: Option<u8>,
 }
 
 async fn challenge(State(s): State<App>, Visitor(ip): Visitor, Json(id): Json<Identity>) -> Reply {
@@ -109,29 +136,41 @@ async fn chat(
     State(s): State<App>,
     Visitor(ip): Visitor,
     headers: HeaderMap,
-    Json(q): Json<Question>,
+    Json(request): Json<ChatRequest>,
 ) -> Reply {
     let c = s.store.claims(&headers)?;
     // One deadline for the authenticated operation, including SQL admission and save.
-    upstream::bounded(chat_turn(&s, ip, c, q)).await
+    match request {
+        ChatRequest::Message(q) => upstream::bounded(chat_turn(&s, ip, c, q)).await,
+        ChatRequest::Open(event) => upstream::bounded_open(welcome::open(&s, ip, c, event)).await,
+    }
 }
 
-async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
-    let text = q.message.trim();
-    let evm = match (
-        q.chain.as_deref().unwrap_or("solana"),
-        q.evm_address.as_deref(),
-    ) {
-        ("solana", None) => None,
+fn active_account<'a>(
+    chain: Option<&str>,
+    evm_address: Option<&'a str>,
+) -> Result<Option<&'a str>> {
+    match (chain.unwrap_or("solana"), evm_address) {
+        ("solana", None) => Ok(None),
         ("avalanche", Some(a))
             if a.len() == 42
                 && a.starts_with("0x")
                 && a[2..].bytes().all(|c| c.is_ascii_hexdigit()) =>
         {
-            Some(a)
+            Ok(Some(a))
         }
+        _ => Err(Failure::Invalid),
+    }
+}
+
+async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
+    let rich = match q.ui_version {
+        None => false,
+        Some(1) => true,
         _ => return Err(Failure::Invalid),
     };
+    let text = q.message.trim();
+    let evm = active_account(q.chain.as_deref(), q.evm_address.as_deref())?;
     if text.is_empty() || text.encode_utf16().count() > 1024 {
         return Err(Failure::Invalid);
     }
@@ -151,11 +190,34 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
     // Charge before the first outbound request, even if a provider subsequently fails.
     s.store.admit_chat(&c.sub).await?;
     let owner = address(&c.sub)?;
-    let fresh = s.services.fresh(&owner, evm).await;
-    let (answer, plan, action) = s
-        .services
-        .respond_with_context(&owner, text, &convo.history, evm, &fresh)
-        .await?;
+    let mut fresh = s.services.snapshot_for_turn(&owner, evm, rich).await;
+    let cards::Turn {
+        answer,
+        plan,
+        action,
+        ui,
+    } = if rich {
+        let details = fresh
+            .as_object_mut()
+            .unwrap()
+            .remove("details")
+            .unwrap_or(Value::Null);
+        fresh["cards"] = json!(true);
+        s.services
+            .present(&owner, text, &convo.history, evm, &fresh, &details)
+            .await?
+    } else {
+        let (answer, plan, action) = s
+            .services
+            .respond_with_context(&owner, text, &convo.history, evm, &fresh)
+            .await?;
+        cards::Turn {
+            answer,
+            plan,
+            action,
+            ui: None,
+        }
+    };
     s.store
         .save(
             &c,
@@ -168,9 +230,11 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
             answer.clone(),
         )
         .await?;
-    Ok(Json(
-        json!({"session":q.session,"answer":answer,"plan":plan,"action":action,"suggestions":fresh["suggestions"]}),
-    ))
+    let mut reply = json!({"session":q.session,"answer":answer,"plan":plan,"action":action,"suggestions":fresh["suggestions"]});
+    if let Some(ui) = ui {
+        reply["ui"] = ui;
+    }
+    Ok(Json(reply))
 }
 
 fn routes(s: App) -> Router {
@@ -209,7 +273,16 @@ fn token_limit(value: Option<&str>) -> Result<u64> {
         .ok_or(Failure::Invalid)
 }
 
+fn demo_limits(value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(Failure::Invalid),
+    }
+}
+
 async fn connect(database_url: &str, mut services: Services) -> Result<App> {
+    let demo = demo_limits(std::env::var("WAILLET_DEMO_LIMITS").ok().as_deref())?;
     let trusted_proxy = session::trusted_proxy()?;
     let limit = token_limit(std::env::var("WAILLET_DAILY_TOKEN_LIMIT").ok().as_deref())?;
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -226,9 +299,9 @@ async fn connect(database_url: &str, mut services: Services) -> Result<App> {
     services.meter = Some(usage::Meter::new(pool.clone(), limit));
     let state = Arc::new(Api {
         services,
-        memory: Memory::new(),
+        memory: Memory::with_demo(demo),
         trusted_proxy,
-        store: Store { pool, key },
+        store: Store { pool, key, demo },
     });
     spawn_sweep(Arc::downgrade(&state), Duration::from_secs(60));
     Ok(state)
@@ -248,6 +321,8 @@ fn spawn_sweep(weak: std::sync::Weak<Api>, interval: Duration) -> tokio::task::J
 
 /// Validate proxy and provider configuration before opening listeners or touching the database.
 pub fn check_provider(config: &str) -> std::io::Result<()> {
+    demo_limits(std::env::var("WAILLET_DEMO_LIMITS").ok().as_deref())
+        .map_err(|_| std::io::Error::other("Invalid WAILLET_DEMO_LIMITS"))?;
     session::trusted_proxy()
         .map_err(|_| std::io::Error::other("Invalid WAILLET_TRUSTED_PROXY_IP"))?;
     rpc_config::load()?;

@@ -30,5 +30,13 @@
   "faq-rate": {
     "domain": "proofs/faq-rate.smt2",
     "violation": "proofs/faq-rate-violation.smt2"
+  },
+  "rich-review": {
+    "domain": "proofs/rich-review.smt2",
+    "violation": "proofs/rich-review-violation.smt2"
+  },
+  "demo-rate": {
+    "domain": "proofs/demo-rate.smt2",
+    "violation": "proofs/demo-rate-violation.smt2"
   }
 }

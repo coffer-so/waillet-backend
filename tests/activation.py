@@ -108,6 +108,13 @@ class Configuration(unittest.TestCase):
                                            telegram_token="fixture-token",
                                            telegram_chat_id="fixture-chat"))
 
+    def test_demo_is_an_operator_only_boolean(self):
+        for flag in ("0","1"):
+            public, _ = release.settings(dict(CONFIG, WAILLET_DEMO_LIMITS=flag), Path("/fixture"), IMAGE)
+            self.assertEqual(public["WAILLET_DEMO_LIMITS"], flag)
+        with self.assertRaises(ValueError):
+            release.settings(dict(CONFIG, WAILLET_DEMO_LIMITS="true"), Path("/fixture"), IMAGE)
+
     def test_solana_rpc_allowlist(self):
         private_url = "https://shared.eu-central-1.getblock.io/fixture_RPC-9"
         for rpc in (release.PUBLIC_RPC, private_url, private_url + "/", private_url.ljust(2047, "x")):

@@ -62,27 +62,52 @@ impl FromRequestParts<App> for Visitor {
 }
 
 pub(super) struct Memory {
+    demo: bool,
     chat: Mutex<Calls>,
     reads: Mutex<Calls>,
+    opened: Mutex<VecDeque<(Instant, String, bool)>>,
     inference: Semaphore,
     pub(crate) faq: Semaphore,
     rpc: Semaphore,
 }
 
 impl Memory {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_demo(false)
+    }
+    pub fn with_demo(demo: bool) -> Self {
         Self {
+            demo,
             chat: Mutex::default(),
             reads: Mutex::default(),
+            opened: Mutex::default(),
             inference: Semaphore::new(2),
             faq: Semaphore::new(4),
             rpc: Semaphore::new(8),
         }
     }
 
+    // Bound the queue by admitting through reserve(ip,None) first.
+    pub fn admit_open(&self, address: &str, evm: bool) -> Result<()> {
+        let mut recent = self.opened.lock().unwrap();
+        let now = Instant::now();
+        recent.retain(|(at, _, _)| now.duration_since(*at) < Duration::from_secs(10));
+        if recent
+            .iter()
+            .any(|(_, key, chain)| key == address && *chain == evm)
+        {
+            return Err(Failure::Cooldown);
+        }
+        recent.push_back((now, address.to_owned(), evm));
+        Ok(())
+    }
+
     pub fn reserve(&self, ip: IpAddr, address: Option<&str>) -> Result<SemaphorePermit<'_>> {
         let chat = address.is_some();
-        let (slots, requests, budget, burst, per_ip, window) = if chat {
+        let (slots, requests, budget, burst, per_ip, window) = if chat && self.demo {
+            (&self.inference, &self.chat, 1000, 20, 18, DAY)
+        } else if chat {
             (&self.inference, &self.chat, 1000, 20, 5, DAY)
         } else {
             (&self.rpc, &self.reads, 120, 120, 30, MINUTE)
@@ -110,7 +135,7 @@ impl Memory {
                     .iter()
                     .filter(|(_, net, owner)| *net == ip || address == owner.as_deref())
                     .count()
-                    >= 30)
+                    >= if self.demo { 300 } else { 30 })
         {
             return Err(Failure::Busy);
         }

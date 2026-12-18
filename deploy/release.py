@@ -25,7 +25,7 @@ GETBLOCK_RPC = re.compile(
     r"https://shared\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.getblock\.io/[A-Za-z0-9_-]+/?"
 )
 CONFIG_KEYS = {
-    "WAILLET_PROVIDER", "WAILLET_DAILY_TOKEN_LIMIT", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
+    "WAILLET_DEMO_LIMITS", "WAILLET_PROVIDER", "WAILLET_DAILY_TOKEN_LIMIT", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
     "OPENROUTER_MODEL", "OPENROUTER_API_KEY", "VENICE_MODEL", "VENICE_API_KEY",
     "CWALLET_RPC_URL", "CWALLET_AVALANCHE_RPC_URL", "CWALLET_ETHEREUM_RPC_URL",
 }
@@ -84,6 +84,9 @@ def settings(config, directory, image):
                   WAILLET_DAILY_TOKEN_LIMIT=limit, WAILLET_BOT_UID="10001", WAILLET_KEY_UID="10001",
                   WAILLET_SECRETS=str(directory), WAILLET_KEY_PATH=str(directory / "provider_key"),
                   WAILLET_KEY_NAME=key_name)
+    if "WAILLET_DEMO_LIMITS" in config:
+        require(config["WAILLET_DEMO_LIMITS"] in {"0", "1"})
+        public["WAILLET_DEMO_LIMITS"] = config["WAILLET_DEMO_LIMITS"]
     return public, private
 
 

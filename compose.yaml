@@ -65,6 +65,7 @@ services:
       WAILLET_PROVIDER: "${WAILLET_PROVIDER:-}"
       WAILLET_MODEL: "${WAILLET_MODEL:-}"
       WAILLET_OLLAMA_URL: http://host.docker.internal:11434/api/chat
+      WAILLET_DEMO_LIMITS: "${WAILLET_DEMO_LIMITS:-0}"
       WAILLET_DAILY_TOKEN_LIMIT: ${WAILLET_DAILY_TOKEN_LIMIT:-1000000}
     volumes:
       - socket:/var/run/postgresql:ro

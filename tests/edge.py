@@ -238,7 +238,7 @@ class TestOrigin(unittest.TestCase):
             for invalid in (path + "/", path + "?sensitive-example", path + "/chat",
                             "/v1/coffer//faq", "/v1/coffer/%66aq", "/v1/coffer"):
                 self.assertEqual(request(invalid, "POST"), 404)
-            self.assertEqual(request(path, "POST", body=b"x" * 4097), 413)
+            self.assertEqual(request(path, "POST", body=b"x" * 8193), 413)
             self.assertEqual(request(path, "POST", tls=False), 404)
             self.assertEqual(request("/v1/chat", "OPTIONS"), 403)
             self.assertFalse(hasattr(backend, "route"))

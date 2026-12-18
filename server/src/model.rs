@@ -291,7 +291,7 @@ fn bounded_request(
             } else {
                 context.remove("untrustedHistory");
             }
-        } else if !["protocolReference", "assets", "coffer"]
+        } else if !["protocolReference", "assets", "coffer", "documentation"]
             .into_iter()
             .any(|name| context.remove(name).is_some())
         {

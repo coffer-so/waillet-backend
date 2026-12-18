@@ -1,0 +1,46 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "Transfer prepared. Review the network, recipient, asset, amount and fee. Nothing has been sent.",
+  "plan": {
+    "id": "4853547b-8a15-4f06-9632-6db0d5857b9d",
+    "network": "mainnet",
+    "sender": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+    "recipient": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+    "amount": "100000000",
+    "decimals": 9,
+    "mint": null,
+    "source": null,
+    "destination": null,
+    "fee": "5000",
+    "message": "AQABA4qI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29cgTl3Dqh9F19Wo1Rmw0x+zMuNipG07jeiXfYPW4/Js5QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQICAAEMAgAAAADh9QUAAAAA",
+    "lastValidBlockHeight": 125,
+    "program": "native",
+    "createDestination": false,
+    "rent": "0"
+  },
+  "action": null,
+  "suggestions": [],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000004",
+    "chain": "solana",
+    "account": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "transaction",
+        "source": "plan",
+        "kind": "solana-send",
+        "control": "review",
+        "steps": [
+          "plan"
+        ],
+        "expiresAt": 1700000045
+      }
+    ]
+  }
+}

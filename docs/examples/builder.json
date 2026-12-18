@@ -1,0 +1,26 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "Review the Coffer action and spending limits.",
+  "plan": null,
+  "action": "coffer",
+  "suggestions": [],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000008",
+    "chain": "solana",
+    "account": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "builder",
+        "control": "open",
+        "family": "coffer",
+        "operation": "swap"
+      }
+    ]
+  }
+}

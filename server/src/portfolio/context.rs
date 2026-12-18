@@ -144,7 +144,12 @@ impl Services {
         Ok((assets, available_usdc(response(&first, 3)?, owner)))
     }
 
+    #[cfg(test)]
     pub(crate) async fn sol_context(&self, owner: &Pubkey) -> Value {
+        self.sol_snapshot(owner, false).await
+    }
+
+    pub(crate) async fn sol_snapshot(&self, owner: &Pubkey, rich: bool) -> Value {
         let key = owner.to_string();
         let kamino = async {
             let req = self.http.get(format!(
@@ -173,14 +178,38 @@ impl Services {
         let assets = assets.inspect_err(|_| self.monitor.fault("rpc")).ok();
         let usable =
             |source, result: Result<Value>| result.inspect_err(|_| self.monitor.fault(source)).ok();
-        json!({
+        let mut context = json!({
             "assetCount":assets.as_ref().map(|(rows,_)|rows.len()),
             "usdcAtaRaw":assets.as_ref().and_then(|(_,amount)|amount.map(|n|n.to_string())),
             "assets":assets.as_ref().map(|(rows,_)| &rows[..rows.len().min(24)]),
             "coffer":usable("mcp",stats),
-            "cofferPositions":usable("mcp",wallet.and_then(|v| positions(&key,&v))),
+            "cofferPositions":usable("mcp",wallet.as_ref().map_err(|_| Failure::Provider).and_then(|v| positions(&key,v))),
             "kamino":usable("kamino",market)
-        })
+        });
+        if rich {
+            // Extracted before inference. No provider names or other untrusted text
+            // from the detailed portfolio enter the prompt or chat history.
+            let pools = if !context["cofferPositions"].is_null() {
+                wallet.ok().map(|w| {
+                    w["positions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .take(64)
+                        .map(|p| {
+                            let id = p["pool"].as_str().filter(|x| x.parse::<Pubkey>().is_ok());
+                            let name = p.get("poolName").unwrap_or(&p["name"]);
+                            json!({"pool":id,"label":super::label(name),
+                        "valueUsd":p["valueUsd"].as_f64().filter(|n| n.is_finite() && *n>=0.)})
+                        })
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+            context["details"] = json!({"assets":assets.map(|(rows,_)| rows.into_iter().take(512).collect::<Vec<_>>()),"pools":pools});
+        }
+        context
     }
 }
 

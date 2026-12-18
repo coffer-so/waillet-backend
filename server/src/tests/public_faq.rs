@@ -48,6 +48,7 @@ async fn fixture() -> (
     svc.rpc_url = base.clone();
     svc.avax_url = base.clone();
     svc.kamino_url = base.clone();
+    svc.meteora_url = format!("{base}/meteora");
     svc.jupiter_url = base;
     let db = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
     let state = connect(&db, svc).await.unwrap();
@@ -197,7 +198,7 @@ async fn faq_never_creates_a_chat_or_reuses_a_turn_and_only_supplies_public_data
     )
     .await;
     assert_eq!(status, 429);
-    assert_eq!(h["retry-after"], "60");
+    assert!((1..=5).contains(&h["retry-after"].to_str().unwrap().parse::<u32>().unwrap()));
     assert_eq!(h["access-control-allow-origin"], SITE);
     assert_eq!(reply, json!({"error":429}));
     assert!(observed.is_empty() && queries.is_empty());
@@ -250,12 +251,12 @@ async fn faq_origin_preflight_invalid_input_and_charge_before_work() {
         ),
         (
             submit(12),
-            json!({"question":"x".repeat(2048)}).to_string(),
+            json!({"question":"x".repeat(8192)}).to_string(),
             413,
         ),
         (
             submit(13),
-            json!({"question":"я".repeat(321)}).to_string(),
+            json!({"question":"я".repeat(601)}).to_string(),
             400,
         ),
         (
@@ -287,7 +288,7 @@ async fn faq_origin_preflight_invalid_input_and_charge_before_work() {
         assert_eq!(reply, json!({"error":expected}));
     }
     let _all = state.memory.faq.try_acquire_many(4).unwrap();
-    assert_eq!(send(&api, submit(21), "{}").await.0, 429);
+    assert_eq!(send(&api, submit(21), "{}").await.0, 503);
     assert!(observed.is_empty() && queries.is_empty());
 }
 
@@ -305,4 +306,20 @@ async fn faq_unsafe_provider_responses_fail_closed_and_cost_a_slot() {
         assert_eq!(reply, json!({"error":502}));
         assert_eq!(send(&api, submit(ip), message).await.0, 429);
     }
+}
+
+#[tokio::test]
+async fn faq_accepts_six_hundred_unicode_scalars_and_exposes_a_real_countdown() {
+    let (state, api, _tools, _model) = fixture().await;
+    let input = json!({"question":"💬".repeat(600)}).to_string();
+    let (status, headers, _) = send(&api, submit(35).header("origin", SITE), input.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["access-control-expose-headers"], "Retry-After");
+    let peer = std::net::IpAddr::from([198, 51, 100, 35]);
+    sqlx::query("UPDATE faq_events SET admitted_at=clock_timestamp()-interval '3 seconds' WHERE ip_hash=sha256($1)")
+        .bind(peer.to_string().as_bytes()).execute(&state.store.pool).await.unwrap();
+    let (status, headers, _) = send(&api, submit(35).header("origin", SITE), input).await;
+    assert_eq!(status, 429);
+    assert_eq!(headers["retry-after"], "2");
+    assert_eq!(headers["access-control-expose-headers"], "Retry-After");
 }

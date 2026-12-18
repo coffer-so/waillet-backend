@@ -1,0 +1,37 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "Wallet balances and protocol positions. USD values are estimates. Missing data is unknown.",
+  "plan": null,
+  "action": null,
+  "suggestions": [],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000003",
+    "chain": "solana",
+    "account": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "portfolio",
+        "coverage": "unavailable",
+        "tokens": [],
+        "knownUsd": null,
+        "unpriced": 0,
+        "totalUsd": null
+      },
+      {
+        "type": "positions",
+        "sources": {
+          "coffer": null,
+          "kamino": null,
+          "staking": null,
+          "indexed": null
+        }
+      }
+    ]
+  }
+}

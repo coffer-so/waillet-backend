@@ -1,6 +1,7 @@
 //! Fixed Avalanche C-Chain reads and unsigned proposals. No broadcast methods.
 mod aave;
 mod commands;
+pub(crate) mod send;
 mod swap;
 
 mod context;
@@ -16,7 +17,7 @@ const AAVE: &str = "0x794a61358D6845594F94dc1DB02A252b5b4814aD";
 // https://developers.uniswap.org/docs/protocols/v3/deployments/v3-avalanche-deployments
 const POSITIONS: &str = "0x655C406EBFa14EE2006250925e54ec43AD184f8B";
 // https://developers.circle.com/stablecoins/usdc-contract-addresses
-const USDC: &str = "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E";
+pub(crate) const USDC: &str = "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E";
 const BALANCE_OF: &str = "70a08231"; // balanceOf(address)
 const ACCOUNT_DATA: &str = "bf92857c"; // getUserAccountData(address)
 

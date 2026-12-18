@@ -37,6 +37,7 @@ pub struct Claims {
 pub struct Store {
     pub pool: PgPool,
     pub key: Vec<u8>,
+    pub demo: bool,
 }
 pub struct Chat {
     pub id: Uuid,
@@ -63,6 +64,13 @@ const ADMIT_CHAT: &str = "
     SET previous_at = a.latest_at, latest_at = clock_timestamp()
     WHERE a.previous_at IS NULL OR a.previous_at <= clock_timestamp() - interval '60 seconds'";
 
+const ADMIT_DEMO: &str = "
+    INSERT INTO chat_admissions AS a (wallet_hash, latest_at)
+    VALUES (sha256($1), clock_timestamp())
+    ON CONFLICT (wallet_hash) DO UPDATE
+    SET previous_at = a.latest_at, latest_at = clock_timestamp()
+    WHERE a.latest_at <= clock_timestamp() - interval '10 seconds'";
+
 impl Store {
     pub async fn prune(&self) -> Result<()> {
         sqlx::query("DELETE FROM challenges WHERE expires_at <= now()")
@@ -74,21 +82,23 @@ impl Store {
         sqlx::query("DELETE FROM chat_admissions WHERE latest_at <= now() - interval '60 seconds'")
             .execute(&self.pool)
             .await?;
-        sqlx::query(
-            "DELETE FROM faq_admissions WHERE admitted_at <= now() - interval '60 seconds'",
-        )
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("DELETE FROM faq_events WHERE admitted_at <= now() - interval '1 hour'")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     pub async fn admit_chat(&self, address: &str) -> Result<()> {
-        let result = sqlx::query(ADMIT_CHAT)
+        let result = sqlx::query(if self.demo { ADMIT_DEMO } else { ADMIT_CHAT })
             .bind(address.as_bytes())
             .execute(&self.pool)
             .await?;
         if result.rows_affected() != 1 {
-            return Err(Failure::Busy);
+            return Err(if self.demo {
+                Failure::Cooldown
+            } else {
+                Failure::Busy
+            });
         }
         Ok(())
     }
@@ -166,6 +176,16 @@ impl Store {
             .map_err(|_| Failure::Unauthorized)
     }
 
+    pub(crate) async fn check_session(&self, c: &Claims, id: Uuid) -> Result<()> {
+        let valid=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM chats WHERE address=$1 AND device=$2 AND session=$3 AND expires_at>now())")
+            .bind(&c.sub).bind(c.device).bind(id).fetch_one(&self.pool).await?;
+        if valid {
+            Ok(())
+        } else {
+            Err(Failure::Conflict)
+        }
+    }
+
     pub async fn current(&self, c: &Claims, reset: bool) -> Result<Chat> {
         let (id,revision,DbJson(history))=sqlx::query_as::<_,(Uuid,i64,DbJson<History>)>(
            "INSERT INTO chats (address,device,session,expires_at) VALUES ($1,$2,$3,now()+interval '24 hours')
@@ -216,7 +236,11 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        Store { pool, key: vec![] }
+        Store {
+            pool,
+            key: vec![],
+            demo: false,
+        }
     }
 
     fn wallet() -> String {
@@ -224,6 +248,26 @@ mod tests {
         getrandom::fill(&mut seed).unwrap();
         let key = ed25519_dalek::SigningKey::from_bytes(&seed);
         solana_pubkey::Pubkey::new_from_array(key.verifying_key().to_bytes()).to_string()
+    }
+
+    #[tokio::test]
+    async fn demo_retains_cooldown_across_logins_and_mode_changes() {
+        let mut client = store().await;
+        client.demo = true;
+        let owner = wallet();
+        client.admit_chat(&owner).await.unwrap();
+        assert!(matches!(
+            client.admit_chat(&owner).await,
+            Err(Failure::Cooldown)
+        ));
+        sqlx::query("UPDATE chat_admissions SET latest_at=now()-interval '10 seconds' WHERE wallet_hash=sha256($1)")
+            .bind(owner.as_bytes()).execute(&client.pool).await.unwrap();
+        client.admit_chat(&owner).await.unwrap();
+        client.demo = false;
+        assert!(matches!(
+            client.admit_chat(&owner).await,
+            Err(Failure::Busy)
+        ));
     }
 
     #[tokio::test]

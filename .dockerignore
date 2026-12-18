@@ -8,3 +8,5 @@
 !server/knowledge/faq.txt
 !server/knowledge/COFFER-LICENSE
 !server/examples/smoke.rs
+
+!server/knowledge/sources/index.jsonl

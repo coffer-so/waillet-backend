@@ -12,19 +12,22 @@ BINDINGS = {
     "server/schema.sql": [
         "nonce uuid PRIMARY KEY",
         "wallet_hash bytea PRIMARY KEY",
-        "ip_hash bytea PRIMARY KEY",
+        "PRIMARY KEY (ip_hash, admitted_at)",
         "PRIMARY KEY (address, device)",
         "CHECK (jsonb_array_length(history) <= 6)",
     ],
     "server/src/faq_limit.rs": [
-        "LOCK TABLE faq_admissions IN EXCLUSIVE MODE",
+        "LOCK TABLE faq_events IN EXCLUSIVE MODE",
         "SELECT clock_timestamp() AS ts, sha256($1) AS peer",
-        "WHERE a.admitted_at <= instant.ts - interval '60 seconds' AND a.ip_hash <> instant.peer",
-        "WHERE (SELECT count(*) FROM faq_admissions WHERE admitted_at > instant.ts - interval '60 seconds') < 50",
-        "ON CONFLICT (ip_hash) DO UPDATE SET admitted_at = excluded.admitted_at",
-        "WHERE a.admitted_at <= excluded.admitted_at - interval '60 seconds'",
+        "max(admitted_at) + interval '5 seconds' AS cooldown",
+        "CASE WHEN count(*) >= 60 THEN min(admitted_at) + interval '1 hour' END AS hourly",
+        "WHERE ip_hash = peer AND admitted_at > ts - interval '1 hour'",
+        "CASE WHEN count(*) >= 50 THEN min(admitted_at) + interval '60 seconds' END AS global_reset",
+        "WHERE admitted_at > ts - interval '60 seconds'",
+        "ceil(extract(epoch FROM greatest(ts,cooldown,hourly,global_reset) - ts))",
+        "SELECT peer, ts FROM decision WHERE wait_seconds = 0",
         ".bind(ip.to_canonical().to_string().as_bytes())",
-        "tx.commit().await?; if admitted == 1",
+        "tx.commit().await?; if wait > 0 {Err(Failure::Retry(wait as u32))}",
     ],
     "server/src/faq.rs": ["s.store.admit_faq(ip).await?;"],
     "server/src/lib.rs": [
@@ -36,8 +39,9 @@ BINDINGS = {
         "ON CONFLICT (wallet_hash) DO UPDATE SET previous_at = a.latest_at, latest_at = clock_timestamp()",
         "WHERE a.previous_at IS NULL OR a.previous_at <= clock_timestamp() - interval '60 seconds'",
         "DELETE FROM chat_admissions WHERE latest_at <= now() - interval '60 seconds'",
-        "sqlx::query(ADMIT_CHAT).bind(address.as_bytes()).execute(&self.pool)",
-        "if result.rows_affected() != 1 { return Err(Failure::Busy); }",
+        "WHERE a.latest_at <= clock_timestamp() - interval '10 seconds'",
+        "sqlx::query(if self.demo { ADMIT_DEMO } else { ADMIT_CHAT }).bind(address.as_bytes()).execute(&self.pool)",
+        "if result.rows_affected() != 1 { return Err(if self.demo {Failure::Cooldown} else {Failure::Busy}); }",
         "key.verify_strict(challenge_text(&p.address, p.device, &p.nonce).as_bytes(), &sig,)",
         "DELETE FROM challenges WHERE nonce=$1 AND address=$2 AND device=$3 AND expires_at>now()",
         ".bind(nonce).bind(&p.address).bind(p.device).execute(&self.pool)",
@@ -52,16 +56,23 @@ BINDINGS = {
         ".bind(DbJson(chat.history)).bind(&c.sub).bind(c.device).bind(chat.id).bind(chat.revision)",
         "if res.rows_affected()!=1 { return Err(Failure::Conflict); }",
     ],
+    "server/src/cards.rs": [
+        "if let Some(request)=&plan",
+        'let control=if eligible && expires>now {"review"}else{"preview"};',
+        'let expires=(now+45).min(plan["deadline"].as_u64().unwrap_or(u64::MAX));',
+        'if plan["chainId"]!=43114 || plan["from"]!=account',
+        'if plan["network"]!="mainnet" || plan["sender"]!=account',
+    ],
     "server/src/chain.rs": [
         "let n = units(&transfer.amount, decimals)?;",
-        "let from=get_associated_token_address(sender,&mint);",
-        "let to=get_associated_token_address(recipient,&mint);",
+        "let from=ata(sender,&mint,&program);",
+        "let to=ata(recipient,&mint,&program);",
         "let mut data=vec![12];data.extend_from_slice(&n.to_le_bytes());data.push(decimals);",
-        "program_id:SPL, accounts:vec![AccountMeta::new(from,false),AccountMeta::new_readonly(mint,false),"
+        "program_id:program, accounts:vec![AccountMeta::new(from,false),AccountMeta::new_readonly(mint,false),"
         "AccountMeta::new(to,false),AccountMeta::new_readonly(*sender,true),],data,",
-        "solana_system_interface::instruction::transfer(sender,recipient,n)",
-        "Message::new_with_blockhash(&[ix], Some(sender), &block)",
-        "if msg.account_keys.len()!=if transfer.mint.is_some(){5}else{3}",
+        "solana_system_interface::instruction::transfer(sender,recipient,n,)",
+        "Message::new_with_blockhash(&instructions, Some(sender), &block)",
+        "if msg.account_keys.len()!=expected_keys",
         "message: STANDARD.encode(msg.serialize())",
     ],
     "server/src/monitor.rs": [
@@ -123,11 +134,26 @@ BINDINGS = {
 
 # A broken guard or field should give a concrete SAT counterexample.
 MUTATIONS = {
-    "faq-rate": [
-        ("(< total 50)", "(<= total 50)"),
-        ("(<= lastAt limit)", "true"),
-        ("(<= lastAt limit)", "(< lastAt limit)"),
+    "rich-review": [
+        ("and explicit builderOK", "and (or modelView explicit) builderOK"),
+        ("(not opened)", "true"),
+        ("hasPlan bound", "hasPlan true"),
+        ("card eligible", "card true"),
+        ("(> expires now)", "(>= expires now)"),
+        ("deadline (+ now 45)))", "deadline (+ now 46)))"),
+    ],
+    "demo-rate": [
+        ("10000000", "9999999"),
+        ("(<= lastAt (- now", "(< lastAt (- now"),
         ("(ite grant now lastAt)", "now"),
+    ],
+    "faq-rate": [
+        ("(>= minuteCount 50)", "(> minuteCount 50)"),
+        ("(>= hourCount 60)", "(> hourCount 60)"),
+        ("5000000 newest", "4999999 newest"),
+        ("5000000 newest", "5000001 newest"),
+        ("(max2 hourly overall)", "overall"),
+        ("999999", "0"),
         ("(ite grant 1 0)", "0"),
     ],
     "wallet-rate": [

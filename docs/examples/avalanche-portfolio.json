@@ -1,0 +1,88 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "Wallet balances and protocol positions. USD values are estimates. Missing data is unknown.",
+  "plan": null,
+  "action": null,
+  "suggestions": [
+    {
+      "command": "Swap 0.098 AVAX to native USDC with 1% slippage",
+      "demo": false
+    },
+    {
+      "command": "Swap 0.245 AVAX to native USDC with 1% slippage",
+      "demo": false
+    }
+  ],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000002",
+    "chain": "avalanche",
+    "account": "0x1111111111111111111111111111111111111111",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "portfolio",
+        "coverage": "partial",
+        "tokens": [
+          {
+            "symbol": "AVAX",
+            "asset": null,
+            "amount": "1000000000000000000",
+            "decimals": 18,
+            "program": "native",
+            "flagged": false,
+            "priceUsd": "28.5",
+            "priceAt": 1699999980,
+            "valueUsd": "28.50"
+          },
+          {
+            "symbol": "USDC",
+            "asset": "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
+            "amount": "0",
+            "decimals": 6,
+            "program": "erc20",
+            "flagged": false,
+            "priceUsd": "1",
+            "priceAt": 1699999980,
+            "valueUsd": "0.00"
+          },
+          {
+            "symbol": null,
+            "asset": "0x3333333333333333333333333333333333333333",
+            "amount": "100000000000000000000",
+            "decimals": 18,
+            "program": "erc20",
+            "flagged": true,
+            "priceUsd": null,
+            "priceAt": null,
+            "valueUsd": null
+          }
+        ],
+        "knownUsd": "28.50",
+        "unpriced": 1,
+        "totalUsd": null
+      },
+      {
+        "type": "positions",
+        "sources": {
+          "aave": {
+            "collateralUsd8": "1000000000",
+            "debtUsd8": "400000000",
+            "availableUsd8": "350000000",
+            "healthFactor": "2"
+          },
+          "uniswapNfts": "3"
+        }
+      },
+      {
+        "type": "suggestions",
+        "source": "suggestions",
+        "control": "prefill"
+      }
+    ]
+  }
+}

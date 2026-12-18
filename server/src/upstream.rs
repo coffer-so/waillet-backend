@@ -20,6 +20,14 @@ pub(super) async fn bounded<T>(turn: impl Future<Output = Result<T>>) -> Result<
     within(MAX_TURN, turn).await
 }
 
+// A read-only opening may request two indexes, three spot batches,
+// one historical batch and one shared opportunities refresh. No model.
+pub(super) async fn bounded_open<T>(turn: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(MAX_TURN, REMAINING.scope(Cell::new(7), turn))
+        .await
+        .map_err(|_| Failure::Timeout)?
+}
+
 async fn within<T>(duration: Duration, turn: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(duration, REMAINING.scope(Cell::new(MAX_REQUESTS), turn))
         .await
@@ -45,6 +53,11 @@ pub(super) struct Services {
     pub rpc_url: String,
     pub mcp_url: String,
     pub jupiter_url: String,
+    pub prices_url: String,
+    pub meteora_url: String,
+    pub yields_url: String,
+    pub history_url: String,
+    pub index_url: String,
     pub avax_url: String,
     pub profile: crate::model::Profile,
     pub kamino_url: String,
@@ -68,6 +81,11 @@ impl Services {
             rpc_url: crate::rpc_config::SOLANA.into(),
             mcp_url: "https://mcp.coffer.so/mcp".into(),
             avax_url: crate::rpc_config::AVALANCHE.into(),
+            yields_url: "https://yields.llama.fi/pools".into(),
+            history_url: "https://coins.llama.fi/prices/historical".into(),
+            meteora_url: "https://dlmm.datapi.meteora.ag/pools".into(),
+            prices_url: "https://coins.llama.fi/prices/current".into(),
+            index_url: "https://data-api.avax.network/v1/chains/43114/addresses".into(),
             jupiter_url: "https://api.jup.ag/swap/v2/order".into(),
             profile,
             kamino_url: "https://api.kamino.finance".into(),
@@ -85,6 +103,9 @@ impl Services {
                 | "getMultipleAccounts"
                 | "getLatestBlockhash"
                 | "getFeeForMessage"
+                | "getProgramAccounts"
+                | "getBlockHeight"
+                | "getMinimumBalanceForRentExemption"
         ) {
             return Err(Failure::Invalid);
         }

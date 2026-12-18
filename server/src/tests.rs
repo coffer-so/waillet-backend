@@ -23,7 +23,7 @@ fn public(i: u8) -> Pubkey {
     Pubkey::new_from_array(test_key(i).verifying_key().to_bytes())
 }
 fn account(owner: String, program: &str, amount: &str) -> Value {
-    json!({"owner":program,"data":{"parsed":{"info":{"owner":owner,"mint":USDC,"state":"initialized","tokenAmount":{"decimals":6,"amount":amount}}}}})
+    json!({"owner":program,"executable":false,"data":{"parsed":{"type":"account","info":{"owner":owner,"mint":USDC,"state":"initialized","tokenAmount":{"decimals":6,"amount":amount}}}}})
 }
 fn rpc_reply(request: &Value, reply: fn(&Value) -> Value) -> Json<Value> {
     Json(match request.as_array() {
@@ -33,6 +33,12 @@ fn rpc_reply(request: &Value, reply: fn(&Value) -> Value) -> Json<Value> {
 }
 async fn rpc(Json(v): Json<Value>) -> Json<Value> {
     rpc_reply(&v, solana_result)
+}
+fn system_account() -> Value {
+    json!({"owner":"11111111111111111111111111111111","executable":false,"lamports":2000000000,"space":0})
+}
+fn mint_account() -> Value {
+    json!({"owner":SPL,"executable":false,"data":{"parsed":{"type":"mint","info":{"decimals":6,"isInitialized":true}}}})
 }
 fn solana_result(v: &Value) -> Value {
     let p = &v["params"];
@@ -67,6 +73,12 @@ fn solana_result(v: &Value) -> Value {
         "getLatestBlockhash" => {
             json!({"value":{"blockhash":public(3).to_string(),"lastValidBlockHeight":125}})
         }
+        "getProgramAccounts" => json!([]),
+        "getBlockHeight" => json!(100),
+        "getMinimumBalanceForRentExemption" => json!(2039280),
+        "getMultipleAccounts" if p[0].as_array().unwrap().len() == 2 => {
+            json!({"value":[system_account(),system_account()]})
+        }
         "getMultipleAccounts" => {
             let recipient = if p[0][1]
                 == spl_associated_token_account_client::address::get_associated_token_address(
@@ -83,7 +95,7 @@ fn solana_result(v: &Value) -> Value {
             if recipient == 3 {
                 other["data"]["parsed"]["info"]["tokenAmount"]["decimals"] = json!(7);
             }
-            json!({"value":[account(public(1).to_string(),SPL,"2000000"),other]})
+            json!({"value":[account(public(1).to_string(),SPL,"2000000"),other,mint_account(),null,null,system_account(),system_account()]})
         }
         "getFeeForMessage" => json!({"value":5000}),
         _ => Value::Null,
@@ -147,6 +159,12 @@ async fn inference(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
             "done":true, "prompt_eval_count":17, "eval_count":9,
             "message":{"content":a, "tool_calls":[{"function":{"name":"swap","arguments":{}}}]}
         })),
+        "wallet-view" => {
+            let input = body["messages"][1]["content"].as_str().unwrap();
+            assert!(!input.contains("\"details\"") && !input.contains("untrusted-label"));
+            Json(json!({"done":true,"prompt_eval_count":17,"eval_count":9,
+                "message":{"content":"WALLET_VIEW\nTu cartera."}}))
+        }
         "action-text" => Json(json!({
             "done":true, "prompt_eval_count":17, "eval_count":9,
             "message":{"content":"Coffer swap 1 SOL to USDC"}
@@ -177,6 +195,10 @@ fn avax_result(body: &Value) -> Value {
         2 => "0x2a".to_owned(),
         3 if body["method"] == "eth_getBalance" => "0xde0b6b3a7640000".to_owned(),
         3 => format!("0x{:064x}", (5u128 << 56) | (6u128 << 48)),
+        4 if body["method"] == "eth_gasPrice" => "0x1234".into(),
+        5 if body["method"] == "eth_getCode" => "0x".into(),
+        8 if body["method"] == "eth_estimateGas" => "0x5208".into(),
+        9 if body["method"] == "eth_call" => "0x".into(),
         4 => format!("0x{:064x}", 2000000),
         5 => format!("0x{:064x}", 100000000),
         6 => format!(
@@ -221,6 +243,11 @@ async fn services() -> Services {
     s.mcp_url = format!("{base}/mcp");
     s.jupiter_url = format!("{base}/order");
     s.kamino_url = base.clone();
+    s.prices_url = format!("{base}/prices");
+    s.meteora_url = format!("{base}/meteora");
+    s.index_url = format!("{base}/index");
+    s.yields_url = format!("{base}/yields");
+    s.history_url = format!("{base}/history");
     s.vybe_url = base;
     s.vybe_key = Some("test-fixture".into());
     s
@@ -505,6 +532,7 @@ async fn proxy_routes_reject_missing_identity_and_isolate_visitors_before_wallet
         store: Store {
             pool: sqlx::PgPool::connect_lazy("postgresql:///unused").unwrap(),
             key: vec![0; 32],
+            demo: false,
         },
     }));
     let get = |peer: &str, source: Option<&str>| {
@@ -1166,7 +1194,9 @@ mod resilience {
             }
             if req["method"] == "getMultipleAccounts" {
                 let src = account(public(1).to_string(), SPL, "1000000");
-                Json(json!({"id":1,"result":{"value":[src,dest]}}))
+                Json(
+                    json!({"id":1,"result":{"value":[src,dest,mint_account(),null,null,system_account(),system_account()]}}),
+                )
             } else {
                 rpc(Json(req)).await
             }
@@ -1734,3 +1764,5 @@ mod guardrails {
 }
 
 mod public_faq;
+
+mod rich;

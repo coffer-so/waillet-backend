@@ -6,9 +6,15 @@ use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_message::Message;
 use solana_pubkey::{pubkey, Pubkey};
-use spl_associated_token_account_client::address::get_associated_token_address;
+use spl_associated_token_account_client::{
+    address::get_associated_token_address_with_program_id as ata,
+    instruction::create_associated_token_account_idempotent,
+};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+mod accounts;
+use accounts::Accounts;
 
 pub(crate) const MAINNET: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 pub(crate) const SPL: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -102,6 +108,9 @@ pub(super) struct TransferPlan {
     source: Option<String>,
     destination: Option<String>,
     fee: String,
+    program: &'static str,
+    create_destination: bool,
+    rent: String,
     pub message: String,
     last_valid_block_height: u64,
 }
@@ -112,25 +121,41 @@ pub(super) struct Transfer {
     pub mint: Option<Pubkey>,
 }
 
-fn build(sender: &Pubkey, transfer: &Transfer, decimals: u8, block: Hash) -> Result<TransferPlan> {
+fn build(
+    sender: &Pubkey,
+    transfer: &Transfer,
+    accounts: &Accounts,
+    block: Hash,
+) -> Result<(TransferPlan, u64)> {
     let recipient = &transfer.recipient;
-    if sender == recipient {
+    let decimals = accounts.decimals;
+    let n = units(&transfer.amount, decimals)?;
+    if n > accounts.available || accounts.destination_balance.checked_add(n).is_none() {
         return Err(Failure::Invalid);
     }
-    let n = units(&transfer.amount, decimals)?;
     let mut source = None;
     let mut destination = None;
-    let ix = if let Some(mint) = transfer.mint {
-        let from = get_associated_token_address(sender, &mint);
-        let to = get_associated_token_address(recipient, &mint);
+    let mut instructions = Vec::with_capacity(2);
+    let program = accounts.program;
+    let create_destination = transfer.mint.is_some() && accounts.rent_space.is_some();
+    let expected_keys;
+    if let Some(mint) = transfer.mint {
+        let from = ata(sender, &mint, &program);
+        let to = ata(recipient, &mint, &program);
         source = Some(from.to_string());
         destination = Some(to.to_string());
-        // SPL Token TransferChecked. No extensions, extra signers or ancillary instructions.
+        if create_destination {
+            instructions.push(create_associated_token_account_idempotent(
+                sender, recipient, &mint, &program,
+            ));
+        }
+        expected_keys = if create_destination { 8 } else { 5 };
+        // Both supported token programs share the TransferChecked wire format.
         let mut data = vec![12];
         data.extend_from_slice(&n.to_le_bytes());
         data.push(decimals);
-        Instruction {
-            program_id: SPL,
+        instructions.push(Instruction {
+            program_id: program,
             accounts: vec![
                 AccountMeta::new(from, false),
                 AccountMeta::new_readonly(mint, false),
@@ -138,15 +163,21 @@ fn build(sender: &Pubkey, transfer: &Transfer, decimals: u8, block: Hash) -> Res
                 AccountMeta::new_readonly(*sender, true),
             ],
             data,
-        }
+        });
     } else {
-        solana_system_interface::instruction::transfer(sender, recipient, n)
-    };
-    let msg = Message::new_with_blockhash(&[ix], Some(sender), &block);
-    if msg.account_keys.len() != if transfer.mint.is_some() { 5 } else { 3 } {
+        expected_keys = 3;
+        instructions.push(solana_system_interface::instruction::transfer(
+            sender, recipient, n,
+        ));
+    }
+    let msg = Message::new_with_blockhash(&instructions, Some(sender), &block);
+    if msg.account_keys.len() != expected_keys
+        || msg.header.num_required_signatures != 1
+        || msg.account_keys[0] != *sender
+    {
         return Err(Failure::Invalid);
     }
-    Ok(TransferPlan {
+    let plan = TransferPlan {
         id: Uuid::new_v4(),
         network: "mainnet",
         sender: sender.to_string(),
@@ -157,9 +188,57 @@ fn build(sender: &Pubkey, transfer: &Transfer, decimals: u8, block: Hash) -> Res
         source,
         destination,
         message: STANDARD.encode(msg.serialize()),
+        program: if program == SPL {
+            "spl"
+        } else if program == TOKEN_2022 {
+            "token2022"
+        } else {
+            "native"
+        },
+        create_destination,
+        rent: "0".into(),
         fee: String::new(),
         last_valid_block_height: 0,
-    })
+    };
+    Ok((plan, if transfer.mint.is_none() { n } else { 0 }))
+}
+
+fn finish(
+    mut plan: TransferPlan,
+    accounts: &Accounts,
+    principal: u64,
+    fee: &Value,
+    rent: u64,
+    latest: &Value,
+    height: &Value,
+) -> Result<TransferPlan> {
+    let last = latest["value"]["lastValidBlockHeight"]
+        .as_u64()
+        .ok_or(Failure::Provider)?;
+    let current = height.as_u64().ok_or(Failure::Provider)?;
+    if !matches!(last.checked_sub(current), Some(1..=150)) {
+        return Err(Failure::Provider);
+    }
+    let fee = fee["value"]
+        .as_u64()
+        .filter(|n| (1..=100_000).contains(n))
+        .ok_or(Failure::Provider)?;
+    if accounts.rent_space == Some(0) && principal < rent {
+        return Err(Failure::Invalid);
+    }
+    // A native transfer funds a new recipient directly. Only ATA creation is
+    // an extra deposit paid by the sender, independently of the network fee.
+    let deposit = if plan.create_destination { rent } else { 0 };
+    if principal
+        .checked_add(fee + deposit)
+        .is_none_or(|cost| cost > accounts.lamports)
+    {
+        return Err(Failure::Invalid);
+    }
+    plan.fee = fee.to_string();
+    plan.rent = deposit.to_string();
+    plan.last_valid_block_height = last;
+    Ok(plan)
 }
 
 impl Services {
@@ -198,64 +277,48 @@ impl Services {
     }
 
     pub async fn transfer(&self, owner: &Pubkey, request: &Transfer) -> Result<TransferPlan> {
+        let keys = accounts::keys(owner, request)?;
         self.mainnet().await?;
-        let decimals = if let Some(mint) = request.mint {
-            let from = get_associated_token_address(owner, &mint);
-            let to = get_associated_token_address(&request.recipient, &mint);
-            let data=self.rpc("getMultipleAccounts",json!([[from.to_string(),to.to_string()],{"encoding":"jsonParsed","commitment":"confirmed"}])).await?;
-            let mut decimals = None;
-            for (i, key) in [owner, &request.recipient].iter().enumerate() {
-                let acc = &data["value"][i];
-                let info = &acc["data"]["parsed"]["info"];
-                if acc["owner"] != SPL.to_string()
-                    || info["owner"] != key.to_string()
-                    || info["mint"] != mint.to_string()
-                    || info["state"] != "initialized"
-                {
-                    return Err(Failure::Invalid);
-                }
-                let d = info["tokenAmount"]["decimals"]
-                    .as_u64()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .ok_or(Failure::Provider)?;
-                if decimals.replace(d).is_some_and(|prior| prior != d) {
-                    return Err(Failure::Provider);
-                }
-                if i == 0
-                    && units(&request.amount, d)?
-                        > info["tokenAmount"]["amount"]
-                            .as_str()
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .ok_or(Failure::Provider)?
-                {
-                    return Err(Failure::Invalid);
-                }
-            }
-            decimals.ok_or(Failure::Provider)?
-        } else {
-            9
-        };
-        let latest = self
-            .rpc("getLatestBlockhash", json!([{"commitment":"confirmed"}]))
+        let data = self
+            .rpc(
+                "getMultipleAccounts",
+                json!([keys,{"encoding":"jsonParsed","commitment":"confirmed"}]),
+            )
             .await?;
+        let accounts = Accounts::parse(owner, request, &data)?;
+        let confirmed = json!({"commitment":"confirmed"});
+        let latest = self.rpc("getLatestBlockhash", json!([confirmed])).await?;
         let block = latest["value"]["blockhash"]
             .as_str()
             .and_then(|s| s.parse().ok())
+            .filter(|b| *b != Hash::default())
             .ok_or(Failure::Provider)?;
-        let mut plan = build(owner, request, decimals, block)?;
-        plan.last_valid_block_height = latest["value"]["lastValidBlockHeight"]
-            .as_u64()
-            .ok_or(Failure::Provider)?;
-        let fee = self
-            .rpc(
-                "getFeeForMessage",
-                json!([plan.message,{"commitment":"confirmed"}]),
-            )
-            .await?;
-        plan.fee = fee["value"].as_u64().ok_or(Failure::Provider)?.to_string();
-        Ok(plan)
+        let (plan, principal) = build(owner, request, &accounts, block)?;
+        let rent = async {
+            match accounts.rent_space {
+                None => Ok(0),
+                Some(space) => self
+                    .rpc(
+                        "getMinimumBalanceForRentExemption",
+                        json!([space, confirmed]),
+                    )
+                    .await?
+                    .as_u64()
+                    .filter(|n| (1..=10_000_000).contains(n))
+                    .ok_or(Failure::Provider),
+            }
+        };
+        let (fee, height, rent) = tokio::try_join!(
+            self.rpc("getFeeForMessage", json!([plan.message, confirmed])),
+            self.rpc("getBlockHeight", json!([confirmed])),
+            rent
+        )?;
+        finish(plan, &accounts, principal, &fee, rent, &latest, &height)
     }
 }
+
+#[cfg(test)]
+mod transfer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -277,6 +340,6 @@ mod tests {
             amount: "1".into(),
             recipient: mint,
         };
-        assert!(build(&owner, &t, 0, Hash::default()).is_err());
+        assert!(accounts::keys(&owner, &t).is_err());
     }
 }

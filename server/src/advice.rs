@@ -121,7 +121,17 @@ fn avalanche(data: &mut Value) -> Vec<Value> {
 }
 
 impl Services {
+    #[cfg(test)]
     pub(crate) async fn fresh(&self, owner: &Pubkey, evm: Option<&str>) -> Value {
+        self.snapshot_for_turn(owner, evm, false).await
+    }
+
+    pub(crate) async fn snapshot_for_turn(
+        &self,
+        owner: &Pubkey,
+        evm: Option<&str>,
+        rich: bool,
+    ) -> Value {
         upstream::refresh(async {
             let (mut data, suggestions) = if let Some(address) = evm {
                 let snapshot = if address.trim_start_matches("0x").bytes().all(|c| c == b'0') {
@@ -142,7 +152,7 @@ impl Services {
                 let suggestions = avalanche(&mut data);
                 (data, suggestions)
             } else {
-                let mut data = self.sol_context(owner).await;
+                let mut data = self.sol_snapshot(owner, rich).await;
                 data["network"] = json!("solana");
                 data["address"] = json!(owner.to_string());
                 let suggestions = solana(&mut data);

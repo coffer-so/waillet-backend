@@ -1,0 +1,154 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "Welcome back! Estimated token balance: $153.50. Compare rates across liquid markets below. Yields can change.",
+  "plan": null,
+  "action": null,
+  "suggestions": [
+    {
+      "command": "Quote 0.1 SOL to USDC",
+      "demo": false
+    },
+    {
+      "command": "Kamino supply 0.5 USDC",
+      "demo": false
+    },
+    {
+      "command": "Quote 0.2 USDC to SOL",
+      "demo": false
+    }
+  ],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000010",
+    "chain": "solana",
+    "account": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "portfolio",
+        "coverage": "complete",
+        "tokens": [
+          {
+            "symbol": "SOL",
+            "asset": null,
+            "amount": "1010000000",
+            "decimals": 9,
+            "program": "native",
+            "flagged": false,
+            "priceUsd": "150",
+            "priceAt": 1699999980,
+            "valueUsd": "151.50"
+          },
+          {
+            "symbol": "USDC",
+            "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            "amount": "2000000",
+            "decimals": 6,
+            "program": "spl",
+            "flagged": false,
+            "priceUsd": "1",
+            "priceAt": 1699999980,
+            "valueUsd": "2.00"
+          }
+        ],
+        "knownUsd": "153.50",
+        "unpriced": 0,
+        "totalUsd": "153.50"
+      },
+      {
+        "type": "positions",
+        "sources": {
+          "coffer": {
+            "count": 1,
+            "usd": 5.5,
+            "items": [
+              {
+                "label": "SOL-USDC",
+                "pool": null,
+                "valueUsd": 5.5
+              }
+            ]
+          },
+          "kamino": {
+            "count": 1,
+            "depositsUsd": 2.0,
+            "debtUsd": null
+          },
+          "staking": {
+            "count": 1,
+            "items": [
+              {
+                "account": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+                "state": "initialized",
+                "lamports": "1000000000",
+                "validator": null,
+                "delegatedLamports": "0",
+                "activationEpoch": null,
+                "deactivationEpoch": null
+              }
+            ]
+          },
+          "indexed": {
+            "count": 1,
+            "items": [
+              {
+                "platformId": "orca",
+                "type": "liquidity",
+                "valueUsd": 2.5
+              }
+            ]
+          }
+        }
+      },
+      {
+        "type": "priceChanges",
+        "periodHours": 24,
+        "items": [
+          {
+            "asset": null,
+            "priceThenUsd": "120",
+            "thenAt": 1699913600,
+            "changePct": 25
+          },
+          {
+            "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            "priceThenUsd": "1",
+            "thenAt": 1699913600,
+            "changePct": 0
+          }
+        ]
+      },
+      {
+        "type": "opportunities",
+        "source": "defillama",
+        "asOf": 1699999990,
+        "items": [
+          {
+            "protocol": "Raydium",
+            "category": "dex",
+            "symbol": "WSOL-USDC",
+            "apyPct": 21.54,
+            "tvlUsd": 9102839,
+            "pool": "12edc6f3-4926-4b4f-b97c-38ef6a458574",
+            "held": false
+          },
+          {
+            "protocol": "Kamino Lend",
+            "category": "lending",
+            "symbol": "USDC",
+            "apyPct": 8.00421,
+            "tvlUsd": 28215038,
+            "pool": "6d681636-0c6d-5ad3-b05f-46117f1f02ae",
+            "held": true
+          }
+        ]
+      }
+    ]
+  },
+  "event": "wallet_open",
+  "storageVersion": 1
+}

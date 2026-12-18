@@ -1,0 +1,15 @@
+; The UI chooses a single review control after routing. A model projection
+; is untrusted. Only an explicit parsed transaction may have a plan.
+(set-logic QF_LIA)
+(declare-const explicit Bool)
+(declare-const opened Bool)
+(declare-const modelView Bool)
+(declare-const builderOK Bool)
+(declare-const bound Bool)
+(declare-const eligible Bool)
+(declare-const now Int)
+(declare-const deadline Int)
+(define-fun hasPlan () Bool (and explicit builderOK (not opened)))
+(define-fun card () Bool (and hasPlan bound))
+(define-fun expires () Int (ite (< deadline (+ now 45)) deadline (+ now 45)))
+(define-fun review () Bool (and card eligible (> expires now)))

@@ -1,0 +1,104 @@
+# Wallet UI v1
+
+The extension calls `POST https://waillet-be.coffer.so/v1/chat` with its existing Bearer token and JSON. Set `uiVersion: 1` to request typed blocks. Omitting it on a message keeps the original response shape. Enable v1 only after the client has a v1 decoder. The [standalone Coffer FAQ](../SPEC.md#public-coffer-faq) has no connection to this session or its cards.
+
+[Response schema and wallet-open request](wallet-ui.schema.json) · [Unsigned examples](examples/) · [Login and reset](../SPEC.md#sign-in-with-a-solana-wallet) · [Local approval](../SPEC.md#wallet-approval-boundary)
+
+## First request after unlock
+
+1. Unlock locally. Read the selected public address, active chain and storage schema version. Complete [challenge and login](../SPEC.md#sign-in-with-a-solana-wallet). Hold the JWT in the background context. Never transmit the vault, seed, private key, raw storage, keychain data or signature beyond the dedicated login proof.
+2. On each wallet open, show one incoming chat bubble in a loading state. Dispatch this event once from the extension background context. Coalesce duplicate renders. Use the same event on account or chain switch, bound to the new account. Use the authenticated session UUID, replacing the example value.
+3. Replace that bubble with the result. Never append a fake user message or persist the welcome in chat history. Discard outdated responses after changing account, session, network or lock state. Opening does not call an LLM, consume a chat turn, modify history, extend the session or create a transaction. The API checks the active address/device/session before and after the reads.
+
+```json
+{"event":"wallet_open","session":"7df217dc-d131-4f34-8148-6abc3ae50000","uiVersion":1,"storageVersion":1,"chain":"solana","locale":"ru"}
+```
+
+`storageVersion` is the negotiated local storage **schema** version, currently integer 1. It is echoed on welcome. The backend does not read or migrate extension storage. The separate `uiVersion` selects the wire format. Supported scripted headings use `en` (default) or `ru`. The client can translate fixed labels. For Avalanche use `"chain":"avalanche"` and include `"evm_address":"0x..."` with the full nonzero public C-Chain address. Never include an EVM address on Solana. The Solana owner comes from the JWT. A submitted EVM address is public read context and must match the selected local signing key before any review. Responses always cover **one** selected account on one network. The wallet owns the list of accounts.
+
+[Full welcome response](examples/wallet-open.json). The five blocks appear in order.
+
+| Block | Display |
+|---|---|
+| `text` | `answer` as plain text, once. |
+| `portfolio` | Token balance in USD, per-token price and raw amount. Use the known subtotal label when incomplete. |
+| `positions` | Separate protocol and staking rows. No addition to the token total. |
+| `priceChanges` | 24-hour price movements joined by chain and asset identifier. This excludes transfers, cost basis and wallet profit or loss. |
+| `opportunities` | Up to two lending and two DEX markets ranked by observed APY within each group. Display protocol, assets, APY, TVL, sample time and risk context. No execution control. |
+
+Opening is limited to one event per authenticated Solana address per chain per ten seconds per API process and shares the normal read quota. A different EVM address on the same login does not reset this window. On 429 keep any matching in-memory result, respect `Retry-After` and avoid a retry loop. On 409 discard pending results and reload the current login. On 401 reauthenticate. On unknown schema or 400/422 avoid silently downgrading an action into a legacy plan. A wallet open with a message is invalid.
+
+## Extension integration
+
+The inspected [extension revision](https://github.com/coffer-so/waillet-extension/tree/82a18a1d2d0027d7d280254caff0aabd1c5a1d24/src) treats any truthy legacy plan as a Solana message. Route negotiated replies before that branch. Keep the existing legacy path separate. The backend ships no executable code, HTML, CSS, arbitrary URLs or callbacks. Render native components from a fixed registry. A future Swift client can use the same schema.
+
+| Extension location under src | Integration |
+|---|---|
+| `shared/api/queries/chat/index.ts`, `shared/types/agent.ts` | Add the two request variants and the v1 discriminator. Bundle the schema locally and validate the entire response. |
+| `pages/Home/lib/usePortfolio.ts`, `useBalances.ts` | Trigger one welcome after unlock. Use its bounded snapshot for the bubble. Refresh on-chain balances immediately before spending. |
+| `pages/Home/components/Chat/lib/buildProposals.ts`, `parseCommand.ts` | Check the selected network, session, account and current explicit intent. Branch by card kind before invoking any decoder. |
+| `shared/chains/solana/transferPlan.ts` | Support validated two-instruction ATA creation and Token-2022 only after implementing local checks. An unsupported decoder must disable review. |
+
+Example request adapter. Call this from an extension context with host permission. Supply a bundled JSON Schema 2020-12 validator and a current-account check. Server times are Unix seconds unless specified.
+
+```ts
+async function askWallet(ctx, input, validateV1, stillCurrent) {
+  const account = ctx.chain === "solana" ? ctx.solanaAddress : ctx.evmAddress
+  const body = {
+    session: ctx.session,
+    chain: ctx.chain,
+    ...(ctx.chain === "avalanche" ? {evm_address: account} : {}),
+    uiVersion: 1,
+    ...(input.kind === "open"
+      ? {event: "wallet_open", storageVersion: ctx.storageVersion, locale: ctx.locale === "ru" ? "ru" : "en"}
+      : {message: input.text})
+  }
+  const response = await fetch("https://waillet-be.coffer.so/v1/chat", {
+    method: "POST", redirect: "error", credentials: "omit", cache: "no-store",
+    headers: {"Authorization": "Bearer " + ctx.token, "Content-Type": "application/json"},
+    body: JSON.stringify(body), signal: ctx.abort.signal
+  })
+  if (!response.ok) throw Object.assign(new Error("Wallet request failed"), {
+    status: response.status, retryAfter: Number(response.headers.get("Retry-After"))
+  })
+  const v = await response.json()
+  if (!validateV1(v) || !stillCurrent(ctx) || v.session !== ctx.session ||
+      v.ui.version !== 1 || v.ui.account !== account || v.ui.chain !== ctx.chain ||
+      (input.kind === "open" ? v.event !== "wallet_open" || v.storageVersion !== ctx.storageVersion
+        : v.event !== undefined)) throw new Error("Discard wallet response")
+  return v
+}
+```
+
+## User messages and controls
+
+```json
+{"session":"7df217dc-d131-4f34-8148-6abc3ae50000","uiVersion":1,"message":"Покажи мой баланс"}
+```
+
+A message keeps `answer`, `session`, `plan`, `action` and `suggestions` and adds `ui`. A new `ui.id` identifies this response for deduplication. Never treat it as an authorization or a replay token. Only display blocks actually present. Keep the pending original request locally. Unknown kinds or incompatible schemas must never reach signing. Do not recover actions from restored text. The model may request the read-only dashboard. It cannot provide amounts, calldata, recipient addresses, instructions or controls.
+
+| Type and linked example | Behavior |
+|---|---|
+| [portfolio](examples/solana-portfolio.json), [positions](examples/avalanche-portfolio.json) | Try `Balance`, `Positions`, `Покажи мой баланс` or `Где я застейкал?`. The assistant can also select this combined view in a natural-language answer. |
+| [quotes](examples/quotes.json) | `Quote 0.1 SOL to USDC` compares available verified Coffer and Jupiter outputs in human decimal units. An empty routes array means neither source supplied a quote. Quotes do not authorize a swap. |
+| [builder](examples/builder.json) | `control=open` opens a wallet-owned form. `send` with missing data, Coffer swap/add/remove/create, Jupiter swap, Kamino supply/withdraw/borrow/repay, Avalanche wrap/unwrap/LP or reverse swap require local validation and construction. There are no transaction bytes on these blocks. Disable unsupported forms. |
+| [transaction](examples/solana-send.json) | `source=plan` references the one top-level object. `preview` has no signing control. `review` opens the local decoder, simulation and confirmation flow. Only that flow may expose Sign. |
+| [suggestions](examples/solana-portfolio.json) | `control=prefill` copies an example into the composer. Never submit automatically. Mark `demo=true` as illustrative. |
+
+Send accepts `Send 0.1 SOL to <wallet>`, `Transfer 1 <mint> to <wallet>`, `Переведи 1 USDC на <адрес>` or `Отправь 0,1 AVAX на кошелёк <адрес>`. Enter full addresses. English uses a decimal point. Russian also accepts the decimal comma. No grouping, exponent, inferred recipient, contact lookup, percentages or chained actions. The extension should convert its contacts or other languages to a complete command visibly confirmed by the user. An unsupported token alias never resolves by fuzzy match. A failed eligibility check may instead open the empty Send form. Invalid or unavailable RPC data can return 502.
+
+### Transaction verification
+
+- A review expires 45 seconds after issue or at the earlier swap deadline. Revalidate the actual chain height and deadline. Check `from` or `sender` and network, reconstruct the user's explicit intent independently, simulate the exact bytes with current RPC state, display all asset deltas, recipient, fees, spending approvals and risk. Discard expired or replaced cards. Require a separate local confirmation for each step. No server endpoint signs or broadcasts.
+- **Solana** [send example](examples/solana-send.json). Accept SOL, canonical USDC and explicit SPL or compatible Token-2022 mints. `amount`, `fee`, `rent` are integer strings in base units, lamports and lamports respectively. `message` contains a Base64 legacy unsigned message. Check the sole signer, fee payer, canonical system or token program and last valid block height. Require one transfer instruction. The only allowed prefix when `createDestination=true` is idempotent creation of the recipient's program-specific ATA, paid by the sender. Recompute both ATAs. Verify the mint and decimals of TransferChecked. Supported extensions are mint metadata and immutable owner on token accounts. Transfer fees, hooks, frozen balances, multisig, secondary source accounts and other unsupported extensions are rejected. The recipient must be a nonzero on-curve wallet. An unfunded new native account must receive enough to meet rent requirements.
+- **Avalanche** [send example](examples/avalanche-send.json). Require chain 43114. Native AVAX uses the recipient as `to`, exact hex value and empty `0x` calldata to a code-free address. USDC, WAVAX or an explicit ERC-20 contract use the contract as `to`, zero native value and exactly `transfer(address,uint256)` selector `0xa9059cbb`. Check the encoded recipient and integer amount, token code, decimals, balances, gas and current nonce. The API checks mixed-case checksums, rejects reserved and self addresses, pins simulation and requires the standard success result. Nonstandard ERC-20s can fail. A successful call cannot establish a token's authenticity or its economic behavior.
+- **Avalanche DeFi** [swap](examples/avalanche-swap.json) and [Aave](examples/avalanche-aave.json) follow the [protocol-specific checks](../SPEC.md#avalanche-transaction-requests). Review `steps` in order. `approvalReset` and `approval` refer to fields in `plan`, and `plan` refers to its main transaction. Never batch-sign all steps. Wait for confirmation and re-read state before each subsequent step. Request a fresh plan when needed.
+
+## Data quality and privacy
+
+- Keep raw token amounts as decimal strings and use integer arithmetic. Identify assets by network, program and full mint or contract. The native asset uses null. Symbols are display hints. Do not price flagged assets. Never generate HTML from labels. `coverage` describes the selected sources only. A complete wallet row set is bounded at 512 Solana entries and two Avalanche index pages of 100 tokens in addition to AVAX, USDC and WAVAX. A partial response preserves valid rows. Missing data stays null. [Unavailable example](examples/unavailable.json).
+- [Avalanche Data API](https://build.avax.network/docs/api-reference/data-api/evm-balances/listErc20Balances) receives the public C-Chain address. The indexer can lag the pinned RPC block. Solana reads native, SPL and Token-2022 accounts. [Stake accounts](https://solana.com/developers/docs/references/staking/stake-accounts) match the withdrawal authority. Delegation can be activating or deactivating. Coffer MCP provides LP detail, Kamino covers the primary market, and Vybe requires a configured key. Detail arrays stop at 64 entries. Avalanche covers Aave V3 collateral, debt and health, plus a Uniswap V3 position NFT count. NFT ownership alone does not establish active liquidity. Aave `Usd8` fields use eight decimal places. Protocol summaries may overlap and are excluded from token totals.
+- [DefiLlama prices](https://api-docs.defillama.com/) receives asset IDs only. Up to 135 spot identifiers, quotes at most one hour old, 60 seconds of forward clock skew and minimum confidence 0.5. The displayed `knownUsd` aggregates priced assets then rounds to cents. `totalUsd` is null for incomplete discovery or any unpriced nonzero holding. `unpriced` counts those holdings. Historical changes use up to 30 unique priced assets and a one-hour time tolerance. A missing change is unknown. Always display `priceAt` and `thenAt` when available.
+- [DefiLlama yields](https://github.com/DefiLlama/yield-server) provides an independently cached public comparison sample, refreshed on demand every ten minutes. `asOf` is retrieval time. The upstream pool UUID identifies a dataset record. The selection includes allowlisted lending markets and DEX pools with verified asset IDs, at least $250,000 TVL, annualized APY above 0 and at most 100%, excluding flagged outliers and frozen markets. `held` checks positive holdings of all specified assets. Wrapped assets are distinct. A match does not establish spendability or suitability. Yields are variable, may include incentives, and do not account for price divergence, liquidation risk, gas or individual entry conditions. An unavailable source returns an empty list and a null observation time.
+- The welcome deadline is 25 seconds. It allows five wallet refresh requests plus up to seven optional reads. Private wallet data never enters the shared yield cache. No model is called, and reading the welcome does not hold a database transaction while waiting for providers.

@@ -24,7 +24,7 @@ struct FaqQuestion {
 pub(super) fn endpoint(state: App) -> MethodRouter<App> {
     post(ask)
         .options(|| async { StatusCode::NO_CONTENT })
-        .layer(DefaultBodyLimit::max(2048))
+        .layer(DefaultBodyLimit::max(8192))
         .layer(middleware::from_fn_with_state(state, gate))
 }
 
@@ -81,7 +81,11 @@ async fn gate(
         StatusCode::METHOD_NOT_ALLOWED.into_response()
     } else {
         upstream::bounded(async {
-            let _slot = s.memory.faq.try_acquire().map_err(|_| Failure::Busy)?;
+            let _slot = s
+                .memory
+                .faq
+                .try_acquire()
+                .map_err(|_| Failure::Unavailable)?;
             s.store.admit_faq(ip).await?;
             if request.uri().query().is_some()
                 || request.headers().contains_key(header::CONTENT_ENCODING)
@@ -140,21 +144,35 @@ async fn ask(
 
 async fn answer(services: &Services, input: &str) -> Reply {
     let question = input.trim();
-    if question.is_empty() || input.chars().count() > 320 || guard::unsafe_text(input) {
+    if question.is_empty() || input.chars().count() > 600 || guard::unsafe_text(input) {
         return Err(Failure::Invalid);
     }
-    let (stats, tokens) = tokio::join!(
+    let (stats, tokens, metrics) = tokio::join!(
         public_read(services, "coffer_get_overview", json!({})),
         public_read(services, "coffer_search_tokens", json!({"limit":100})),
+        crate::observations::pools(services, question, true),
     );
     let context = json!({
         "question":question,
         "network":"solana-mainnet",
+        "documentation":crate::reference::retrieve(question,true),
+        "poolReport":crate::observations::scope(&metrics),
+        "overviewAtUtc":httpdate::fmt_http_date(std::time::SystemTime::now()),
         "protocolReference":faq_knowledge::references(question),
         "coffer":stats.as_ref().and_then(public_stats),
         "exactTokens":tokens.as_ref().and_then(|v|matching_tokens(question,v)),
     });
-    let text = services.answer_faq(context).await?;
+    let text = services.answer_faq(context).await.map_err(|error| {
+        if matches!(error, Failure::Busy) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            Failure::Retry(86_400 - (now.as_secs() % 86_400) as u32)
+        } else {
+            error
+        }
+    })?;
+    let text = crate::observations::with_metrics(question, &text, &metrics, 800);
     let answer = brief(&text).inspect_err(|_| services.monitor.fault("model"))?;
     Ok(Json(json!({"answer":answer})))
 }

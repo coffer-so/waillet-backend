@@ -1,0 +1,34 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "Mainnet · quote only · 0.1 SOL\nCoffer — 15 USDC (min 14.925)\nJupiter — unavailable",
+  "plan": null,
+  "action": null,
+  "suggestions": [],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000009",
+    "chain": "solana",
+    "account": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "quotes",
+        "input": "SOL",
+        "output": "USDC",
+        "amount": "0.1",
+        "slippageBps": 50,
+        "routes": [
+          {
+            "protocol": "coffer",
+            "expected": "15",
+            "minimum": "14.925"
+          }
+        ]
+      }
+    ]
+  }
+}

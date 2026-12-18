@@ -1,0 +1,53 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "Transfer prepared. Review the network, recipient, asset, amount and fee. Nothing has been sent.",
+  "plan": {
+    "chainId": 43114,
+    "from": "0x1111111111111111111111111111111111111111",
+    "to": "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
+    "value": "0x0",
+    "data": "0xa9059cbb000000000000000000000000222222222222222222222222222222222222222200000000000000000000000000000000000000000000000000000000000f4240",
+    "kind": "avalanche-send",
+    "asset": "USDC",
+    "token": "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
+    "recipient": "0x2222222222222222222222222222222222222222",
+    "amount": "1000000",
+    "decimals": 6,
+    "block": 42,
+    "balance": "2000000",
+    "nativeBalance": "1000000000000000000",
+    "gasPrice": "0x5d21dba00",
+    "gasEstimate": "0xea60",
+    "feeWei": "1500000000000000",
+    "preflight": {
+      "status": "simulated",
+      "funded": true,
+      "simulated": true
+    }
+  },
+  "action": "avalanche",
+  "suggestions": [],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000005",
+    "chain": "avalanche",
+    "account": "0x1111111111111111111111111111111111111111",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "transaction",
+        "source": "plan",
+        "kind": "avalanche-send",
+        "control": "review",
+        "steps": [
+          "plan"
+        ],
+        "expiresAt": 1700000045
+      }
+    ]
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+  "answer": "Unsigned Aave V3 supply request for 1 USDC on Avalanche. A separate token approval is required. Review the account checks and simulate in your wallet. Nothing has been sent.",
+  "plan": {
+    "chainId": 43114,
+    "from": "0x1111111111111111111111111111111111111111",
+    "to": "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+    "value": "0x0",
+    "data": "0x617ba037000000000000000000000000b97ef9ef8734c71904d8002f8b6bc66dd9c48a6e00000000000000000000000000000000000000000000000000000000000f424000000000000000000000000011111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000",
+    "kind": "avalanche-aave",
+    "operation": "supply",
+    "asset": "USDC",
+    "token": "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
+    "decimals": 6,
+    "amount": "1000000",
+    "block": 42,
+    "balance": "2000000",
+    "balanceKind": "wallet",
+    "approval": {
+      "chainId": 43114,
+      "from": "0x1111111111111111111111111111111111111111",
+      "to": "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
+      "value": "0x0",
+      "data": "0x095ea7b3000000000000000000000000794a61358d6845594f94dc1db02a252b5b4814ad00000000000000000000000000000000000000000000000000000000000f4240",
+      "spender": "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+      "amount": "1000000"
+    },
+    "approvalReset": {
+      "chainId": 43114,
+      "from": "0x1111111111111111111111111111111111111111",
+      "to": "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
+      "value": "0x0",
+      "data": "0x095ea7b3000000000000000000000000794a61358d6845594f94dc1db02a252b5b4814ad0000000000000000000000000000000000000000000000000000000000000000",
+      "spender": "0x794a61358D6845594F94dc1DB02A252b5b4814aD",
+      "amount": "0"
+    },
+    "risk": "Aave V3 · Collateral $10 · Debt $4 · Available to borrow $3.5\nLTV limit 80% · Liquidation threshold 85% · Health factor 2",
+    "allowanceHex": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "preflight": "allowance-reset-required"
+  },
+  "action": "avalanche",
+  "suggestions": [],
+  "ui": {
+    "version": 1,
+    "id": "773cec19-0893-44ca-b121-000000000007",
+    "chain": "avalanche",
+    "account": "0x1111111111111111111111111111111111111111",
+    "issuedAt": 1700000000,
+    "blocks": [
+      {
+        "type": "text",
+        "source": "answer"
+      },
+      {
+        "type": "transaction",
+        "source": "plan",
+        "kind": "avalanche-aave",
+        "control": "review",
+        "steps": [
+          "approvalReset",
+          "approval",
+          "plan"
+        ],
+        "expiresAt": 1700000045
+      }
+    ]
+  }
+}

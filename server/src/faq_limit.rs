@@ -2,41 +2,48 @@
 use crate::{auth::Store, Failure, Result};
 use std::net::IpAddr;
 
-// One timestamp after the lock wait. The DELETE and INSERT share a snapshot:
-// count only live rows and let the upsert alone handle the caller's prior row.
-const ADMIT: &str = "
+// One timestamp after the lock wait. Count live events rather than wallets.
+// Each exhausted quota contributes its next expiry. Round the maximum up once.
+const ADMIT:&str = "
     WITH instant AS MATERIALIZED (
         SELECT clock_timestamp() AS ts, sha256($1) AS peer
     ), expired AS (
-        DELETE FROM faq_admissions AS a USING instant
-        WHERE a.admitted_at <= instant.ts - interval '60 seconds'
-          AND a.ip_hash <> instant.peer
+        DELETE FROM faq_events AS e USING instant
+        WHERE e.admitted_at <= instant.ts - interval '1 hour'
+    ), peer_window AS (
+        SELECT max(admitted_at) + interval '5 seconds' AS cooldown,
+          CASE WHEN count(*) >= 60 THEN min(admitted_at) + interval '1 hour' END AS hourly
+        FROM faq_events,instant
+        WHERE ip_hash = peer AND admitted_at > ts - interval '1 hour'
+    ), global_window AS (
+        SELECT CASE WHEN count(*) >= 50 THEN min(admitted_at) + interval '60 seconds' END AS global_reset
+        FROM faq_events,instant WHERE admitted_at > ts - interval '60 seconds'
+    ), decision AS MATERIALIZED (
+        SELECT peer,ts,ceil(extract(epoch FROM
+            greatest(ts,cooldown,hourly,global_reset) - ts))::integer AS wait_seconds
+        FROM instant,peer_window,global_window
+    ), granted AS (
+        INSERT INTO faq_events (ip_hash, admitted_at)
+        SELECT peer, ts FROM decision WHERE wait_seconds = 0
     )
-    INSERT INTO faq_admissions AS a (ip_hash, admitted_at)
-    SELECT peer, ts FROM instant
-    WHERE (SELECT count(*) FROM faq_admissions
-           WHERE admitted_at > instant.ts - interval '60 seconds') < 50
-    ON CONFLICT (ip_hash) DO UPDATE SET admitted_at = excluded.admitted_at
-    WHERE a.admitted_at <= excluded.admitted_at - interval '60 seconds'";
+    SELECT wait_seconds FROM decision";
 
 impl Store {
     pub(crate) async fn admit_faq(&self, ip: IpAddr) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        // A separate statement ensures the next snapshot includes the last
-        // worker's commit. Release the lock before any MCP or inference traffic.
-        sqlx::query("LOCK TABLE faq_admissions IN EXCLUSIVE MODE")
+        // A separate statement takes a fresh snapshot after the previous writer commits.
+        sqlx::query("LOCK TABLE faq_events IN EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;
-        let admitted = sqlx::query(ADMIT)
+        let wait = sqlx::query_scalar::<_, i32>(ADMIT)
             .bind(ip.to_canonical().to_string().as_bytes())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
-        if admitted == 1 {
-            Ok(())
+        if wait > 0 {
+            Err(Failure::Retry(wait as u32))
         } else {
-            Err(Failure::Busy)
+            Ok(())
         }
     }
 }
@@ -76,6 +83,7 @@ mod tests {
         Store {
             pool: PgPool::connect_with(options.clone()).await.unwrap(),
             key: vec![],
+            demo: false,
         }
     }
 
@@ -98,7 +106,7 @@ mod tests {
         while let Some(task) = tasks.join_next().await {
             match task.unwrap() {
                 Ok(()) => accepted += 1,
-                Err(Failure::Busy) => {}
+                Err(Failure::Retry(_)) => {}
                 other => panic!("unexpected admission {other:?}"),
             }
         }
@@ -114,7 +122,7 @@ mod tests {
             stores[1]
                 .admit_faq("::ffff:192.0.2.1".parse().unwrap())
                 .await,
-            Err(Failure::Busy)
+            Err(Failure::Retry(_))
         ));
         for addr in ["2001:db8::1", "2001:db8::2"] {
             stores[0].admit_faq(addr.parse().unwrap()).await.unwrap();
@@ -126,27 +134,22 @@ mod tests {
         let restarted = store(&db).await;
         assert!(matches!(
             restarted.admit_faq(ip(82)).await,
-            Err(Failure::Busy)
+            Err(Failure::Retry(_))
         ));
         let population = || {
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM faq_admissions")
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM faq_events")
                 .fetch_one(&restarted.pool)
         };
         assert_eq!(population().await.unwrap(), 50);
-        sqlx::query("UPDATE faq_admissions SET admitted_at = now() - interval '60 seconds' WHERE ip_hash=sha256($1)")
-            .bind(ip(1).to_string().as_bytes())
-            .execute(&restarted.pool).await.unwrap();
-        assert!(matches!(
-            restarted.admit_faq("2001:db8::1".parse().unwrap()).await,
-            Err(Failure::Busy)
-        ));
+        sqlx::query("UPDATE faq_events SET admitted_at=now()-interval '60 seconds' WHERE ip_hash=sha256($1)")
+            .bind(ip(1).to_string().as_bytes()).execute(&restarted.pool).await.unwrap();
         restarted.admit_faq(ip(82)).await.unwrap();
-        assert_eq!(population().await.unwrap(), 50);
+        assert_eq!(population().await.unwrap(), 51);
         assert!(matches!(
             restarted.admit_faq(ip(83)).await,
-            Err(Failure::Busy)
+            Err(Failure::Retry(_))
         ));
-        sqlx::query("UPDATE faq_admissions SET admitted_at = now() - interval '60 seconds'")
+        sqlx::query("UPDATE faq_events SET admitted_at=now()-interval '1 hour'")
             .execute(&restarted.pool)
             .await
             .unwrap();
@@ -160,44 +163,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn both_windows_expire_at_sixty_seconds_and_denials_do_not_extend_them() {
+    async fn exact_windows_return_the_longest_remaining_wait_and_do_not_extend_on_denial() {
         let client = store(&database().await).await;
-        // Replace only the wall clock in the production query.
         let query = ADMIT.replace(
             "clock_timestamp()",
-            "(timestamptz '2026-01-01 10:00:30+00' + $2::bigint * interval '1 microsecond')",
+            "(timestamptz '2030-01-01 10:00:30+00' + $2::bigint * interval '1 microsecond')",
         );
-        let admit = |n: u8, micros: i64| {
+        let wait = |n: u8, t: i64| {
             let sql = &query;
             let pool = &client.pool;
             async move {
-                sqlx::query(sql)
+                sqlx::query_scalar::<_, i32>(sql)
                     .bind(ip(n).to_string().into_bytes())
-                    .bind(micros)
-                    .execute(pool)
+                    .bind(t)
+                    .fetch_one(pool)
                     .await
                     .unwrap()
-                    .rows_affected()
             }
         };
-        assert_eq!(admit(1, 0).await, 1);
-        assert_eq!(admit(1, 30_000_000).await, 0);
-        for n in 2..=50 {
-            assert_eq!(admit(n, 40_000_000).await, 1);
+        assert_eq!(wait(1, 0).await, 0);
+        assert_eq!(wait(1, 1).await, 5);
+        assert_eq!(wait(1, 2_000_000).await, 3);
+        assert_eq!(wait(1, 4_999_999).await, 1);
+        assert_eq!(wait(1, 5_000_000).await, 0);
+        for i in 2..=49 {
+            assert_eq!(wait(i, 6_000_000).await, 0);
         }
-        assert_eq!(admit(51, 59_999_999).await, 0);
-        assert_eq!(admit(1, 59_999_999).await, 0);
-        assert_eq!(admit(1, 60_000_000).await, 1);
-        assert_eq!(admit(51, 99_999_999).await, 0);
-        assert_eq!(admit(51, 100_000_000).await, 1);
-        assert_eq!(admit(1, 119_999_999).await, 0);
-        assert_eq!(admit(1, 120_000_000).await, 1);
+        assert_eq!(wait(1, 7_000_000).await, 53);
+        assert_eq!(wait(50, 59_999_999).await, 1);
+        assert_eq!(wait(1, 60_000_000).await, 0);
+        assert_eq!(wait(2, 60_000_000).await, 5);
+        for i in 1..=57 {
+            assert_eq!(wait(1, 60_000_000 + i * 5_000_000).await, 0);
+        }
+        assert_eq!(wait(1, 345_000_001).await, 3255);
+        assert_eq!(wait(1, 3_599_999_999).await, 1);
+        assert_eq!(wait(1, 3_600_000_000).await, 0);
+        assert_eq!(wait(1, 3_605_000_000).await, 0);
+        assert_eq!(wait(1, 3_605_000_001).await, 55);
+        assert_eq!(wait(2, 3_605_000_001).await, 0);
+    }
+
+    #[tokio::test]
+    async fn prior_release_migrates_once() {
+        let client = store(&database().await).await;
+        sqlx::query(
+            "CREATE TABLE faq_admissions(ip_hash bytea primary key, admitted_at timestamptz)",
+        )
+        .execute(&client.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO faq_admissions VALUES (sha256($1),now())")
+            .bind(ip(1).to_string().as_bytes())
+            .execute(&client.pool)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            sqlx::raw_sql(include_str!("../schema.sql"))
+                .execute(&client.pool)
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            client.admit_faq(ip(1)).await,
+            Err(Failure::Retry(1..=5))
+        ));
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM faq_admissions")
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM faq_events")
                 .fetch_one(&client.pool)
                 .await
                 .unwrap(),
-            2
+            1
         );
     }
 }

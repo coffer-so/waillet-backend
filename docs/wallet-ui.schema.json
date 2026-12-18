@@ -1,0 +1,968 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Waillet chat response with wallet UI v1",
+  "description": "Unsigned display data. Before signing, independently verify network, original wallet intent, amounts, accounts, transaction bytes, expiry and simulation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["session", "answer", "plan", "action", "suggestions", "ui"],
+  "properties": {
+    "session": {"$ref": "#/$defs/uuid"},
+    "answer": {"type": "string", "minLength": 1},
+    "plan": {
+      "oneOf": [
+        {"type": "null"},
+        {"$ref": "#/$defs/solana-send"},
+        {"$ref": "#/$defs/avalanche-send"},
+        {"$ref": "#/$defs/avalanche-swap"},
+        {"$ref": "#/$defs/avalanche-aave"}
+      ]
+    },
+    "action": {"enum": [null, "coffer", "jupiter", "kamino", "avalanche"]},
+    "suggestions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command", "demo"],
+        "properties": {"command": {"type": "string", "minLength": 1}, "demo": {"type": "boolean"}}
+      }
+    },
+    "ui": {"$ref": "#/$defs/ui"},
+    "event": {"const": "wallet_open"},
+    "storageVersion": {"const": 1}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"plan": {"type": "null"}}},
+      "then": {
+        "properties": {
+          "ui": {
+            "properties": {"blocks": {"not": {"contains": {"properties": {"type": {"const": "transaction"}}}}}}
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "ui": {
+            "properties": {"blocks": {"not": {"contains": {"properties": {"type": {"const": "builder"}}}}}}
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"plan": {"$ref": "#/$defs/solana-send"}}},
+      "then": {
+        "properties": {
+          "ui": {
+            "properties": {
+              "chain": {"const": "solana"},
+              "blocks": {
+                "contains": {
+                  "properties": {"type": {"const": "transaction"}, "kind": {"const": "solana-send"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"plan": {"$ref": "#/$defs/avalanche-send"}}},
+      "then": {
+        "properties": {
+          "ui": {
+            "properties": {
+              "chain": {"const": "avalanche"},
+              "blocks": {
+                "contains": {
+                  "properties": {"type": {"const": "transaction"}, "kind": {"const": "avalanche-send"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"plan": {"$ref": "#/$defs/avalanche-swap"}}},
+      "then": {
+        "properties": {
+          "ui": {
+            "properties": {
+              "chain": {"const": "avalanche"},
+              "blocks": {
+                "contains": {
+                  "properties": {"type": {"const": "transaction"}, "kind": {"const": "avalanche-swap"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"plan": {"$ref": "#/$defs/avalanche-aave"}}},
+      "then": {
+        "properties": {
+          "ui": {
+            "properties": {
+              "chain": {"const": "avalanche"},
+              "blocks": {
+                "contains": {
+                  "properties": {"type": {"const": "transaction"}, "kind": {"const": "avalanche-aave"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"properties": {"suggestions": {"maxItems": 0}}},
+      "then": {
+        "properties": {
+          "ui": {
+            "properties": {"blocks": {"not": {"contains": {"properties": {"type": {"const": "suggestions"}}}}}}
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "plan": {
+            "type": "object",
+            "properties": {
+              "preflight": {
+                "enum": ["insufficient-balance", "insufficient-avax-for-gas", "gas-estimate-unavailable"]
+              }
+            },
+            "required": ["preflight"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "ui": {
+            "properties": {
+              "blocks": {
+                "contains": {
+                  "properties": {"type": {"const": "transaction"}, "control": {"const": "preview"}}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {"required": ["event"]},
+      "then": {
+        "properties": {
+          "plan": {"type": "null"},
+          "action": {"type": "null"},
+          "ui": {"properties": {"blocks": {"$ref": "#/$defs/welcomeBlocks"}}}
+        }
+      },
+      "else": {"properties": {"ui": {"properties": {"blocks": {"$ref": "#/$defs/chatBlocks"}}}}}
+    }
+  ],
+  "dependentRequired": {"event": ["storageVersion"], "storageVersion": ["event"]},
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "solanaAddress": {"type": "string", "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"},
+    "evmAddress": {"type": "string", "pattern": "^0x[0-9a-fA-F]{40}$"},
+    "units": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,77})$"},
+    "positiveUnits": {"type": "string", "pattern": "^[1-9][0-9]{0,77}$"},
+    "decimal": {"type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$"},
+    "dollars": {"type": "string", "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{2}$"},
+    "quantity": {"type": "string", "pattern": "^0x(0|[1-9a-fA-F][0-9a-fA-F]*)$"},
+    "token": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "symbol",
+        "asset",
+        "amount",
+        "decimals",
+        "program",
+        "flagged",
+        "priceUsd",
+        "priceAt",
+        "valueUsd"
+      ],
+      "properties": {
+        "symbol": {"anyOf": [{"type": "string", "maxLength": 48}, {"type": "null"}]},
+        "asset": {
+          "anyOf": [{"$ref": "#/$defs/solanaAddress"}, {"$ref": "#/$defs/evmAddress"}, {"type": "null"}]
+        },
+        "amount": {"$ref": "#/$defs/units"},
+        "decimals": {"type": "integer", "minimum": 0, "maximum": 255},
+        "program": {"enum": ["native", "spl", "token2022", "erc20"]},
+        "flagged": {"type": "boolean"},
+        "priceUsd": {"anyOf": [{"$ref": "#/$defs/decimal"}, {"type": "null"}]},
+        "priceAt": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "valueUsd": {"anyOf": [{"$ref": "#/$defs/dollars"}, {"type": "null"}]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"program": {"const": "native"}}},
+          "then": {"properties": {"asset": {"type": "null"}}},
+          "else": {
+            "if": {"properties": {"program": {"const": "erc20"}}},
+            "then": {"properties": {"asset": {"$ref": "#/$defs/evmAddress"}}},
+            "else": {"properties": {"asset": {"$ref": "#/$defs/solanaAddress"}}}
+          }
+        },
+        {
+          "if": {"properties": {"flagged": {"const": true}}},
+          "then": {"properties": {"priceUsd": {"type": "null"}}}
+        },
+        {
+          "if": {"properties": {"priceUsd": {"type": "null"}}},
+          "then": {"properties": {"valueUsd": {"type": "null"}, "priceAt": {"type": "null"}}},
+          "else": {
+            "properties": {
+              "valueUsd": {"$ref": "#/$defs/dollars"},
+              "priceAt": {"type": "integer", "minimum": 0}
+            }
+          }
+        }
+      ]
+    },
+    "text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "source"],
+      "properties": {"type": {"const": "text"}, "source": {"const": "answer"}}
+    },
+    "portfolio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "coverage", "tokens", "knownUsd", "unpriced", "totalUsd"],
+      "properties": {
+        "type": {"const": "portfolio"},
+        "coverage": {"enum": ["complete", "partial", "unavailable"]},
+        "tokens": {"type": "array", "minItems": 0, "maxItems": 512, "items": {"$ref": "#/$defs/token"}},
+        "knownUsd": {"anyOf": [{"$ref": "#/$defs/dollars"}, {"type": "null"}]},
+        "unpriced": {"type": "integer", "minimum": 0, "maximum": 512},
+        "totalUsd": {"anyOf": [{"$ref": "#/$defs/dollars"}, {"type": "null"}]}
+      },
+      "if": {"properties": {"coverage": {"const": "complete"}, "unpriced": {"const": 0}}},
+      "then": {
+        "properties": {"totalUsd": {"$ref": "#/$defs/dollars"}, "knownUsd": {"$ref": "#/$defs/dollars"}}
+      },
+      "else": {"properties": {"totalUsd": {"type": "null"}}}
+    },
+    "stake": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "account",
+        "state",
+        "lamports",
+        "validator",
+        "delegatedLamports",
+        "activationEpoch",
+        "deactivationEpoch"
+      ],
+      "properties": {
+        "account": {"$ref": "#/$defs/solanaAddress"},
+        "state": {"enum": ["initialized", "delegated"]},
+        "lamports": {"$ref": "#/$defs/units"},
+        "validator": {"anyOf": [{"$ref": "#/$defs/solanaAddress"}, {"type": "null"}]},
+        "delegatedLamports": {"$ref": "#/$defs/units"},
+        "activationEpoch": {"anyOf": [{"$ref": "#/$defs/units"}, {"type": "null"}]},
+        "deactivationEpoch": {"anyOf": [{"$ref": "#/$defs/units"}, {"type": "null"}]}
+      }
+    },
+    "solanaSources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["coffer", "kamino", "staking", "indexed"],
+      "properties": {
+        "coffer": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["count", "items", "usd"],
+              "properties": {
+                "count": {"type": "integer", "minimum": 0},
+                "items": {
+                  "type": "array",
+                  "minItems": 0,
+                  "maxItems": 64,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["label", "pool", "valueUsd"],
+                    "properties": {
+                      "label": {"type": "string", "pattern": "^[a-zA-Z0-9 ._-]{0,48}$"},
+                      "pool": {"anyOf": [{"$ref": "#/$defs/solanaAddress"}, {"type": "null"}]},
+                      "valueUsd": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]}
+                    }
+                  }
+                },
+                "usd": {"type": "number", "minimum": 0}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "kamino": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["count", "depositsUsd", "debtUsd"],
+              "properties": {
+                "count": {"type": "integer", "minimum": 0},
+                "depositsUsd": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]},
+                "debtUsd": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "staking": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["count", "items"],
+              "properties": {
+                "count": {"type": "integer", "minimum": 0},
+                "items": {
+                  "type": "array",
+                  "minItems": 0,
+                  "maxItems": 64,
+                  "items": {"$ref": "#/$defs/stake"}
+                }
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "indexed": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["count", "items"],
+              "properties": {
+                "count": {"type": "integer", "minimum": 0},
+                "items": {
+                  "type": "array",
+                  "minItems": 0,
+                  "maxItems": 64,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["platformId", "type", "valueUsd"],
+                    "properties": {
+                      "platformId": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,48}$"},
+                      "type": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,48}$"},
+                      "valueUsd": {"type": ["number", "null"]}
+                    }
+                  }
+                }
+              }
+            },
+            {"type": "null"}
+          ]
+        }
+      }
+    },
+    "avalancheSources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["aave", "uniswapNfts"],
+      "properties": {
+        "aave": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["collateralUsd8", "debtUsd8", "availableUsd8", "healthFactor"],
+              "properties": {
+                "collateralUsd8": {"$ref": "#/$defs/units"},
+                "debtUsd8": {"$ref": "#/$defs/units"},
+                "availableUsd8": {"$ref": "#/$defs/units"},
+                "healthFactor": {"anyOf": [{"$ref": "#/$defs/decimal"}, {"type": "null"}]}
+              }
+            },
+            {"type": "null"}
+          ]
+        },
+        "uniswapNfts": {"anyOf": [{"$ref": "#/$defs/units"}, {"type": "null"}]}
+      }
+    },
+    "positions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "sources"],
+      "properties": {
+        "type": {"const": "positions"},
+        "sources": {"anyOf": [{"$ref": "#/$defs/solanaSources"}, {"$ref": "#/$defs/avalancheSources"}]}
+      }
+    },
+    "transaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "kind", "source", "control", "steps", "expiresAt"],
+      "properties": {
+        "type": {"const": "transaction"},
+        "kind": {"enum": ["solana-send", "avalanche-send", "avalanche-swap", "avalanche-aave"]},
+        "source": {"const": "plan"},
+        "control": {"enum": ["review", "preview"]},
+        "steps": {"enum": [["plan"], ["approval", "plan"], ["approvalReset", "approval", "plan"]]},
+        "expiresAt": {"type": "integer", "minimum": 0}
+      },
+      "if": {"properties": {"kind": {"enum": ["solana-send", "avalanche-send", "avalanche-swap"]}}},
+      "then": {"properties": {"steps": {"const": ["plan"]}}}
+    },
+    "builder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "family", "operation", "control"],
+      "properties": {
+        "type": {"const": "builder"},
+        "family": {"enum": ["coffer", "jupiter", "kamino", "avalanche", "send"]},
+        "operation": {"type": "string", "minLength": 1},
+        "control": {"const": "open"}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "family": {"const": "coffer"},
+            "operation": {"enum": ["swap", "add", "remove", "create"]}
+          }
+        },
+        {
+          "properties": {
+            "family": {"const": "kamino"},
+            "operation": {"enum": ["supply", "withdraw", "repay", "borrow"]}
+          }
+        },
+        {
+          "properties": {
+            "family": {"const": "avalanche"},
+            "operation": {"enum": ["wrap", "unwrap", "swap", "lp"]}
+          }
+        },
+        {"properties": {"family": {"const": "jupiter"}, "operation": {"enum": ["swap"]}}},
+        {"properties": {"family": {"const": "send"}, "operation": {"enum": ["send"]}}}
+      ]
+    },
+    "suggestions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "source", "control"],
+      "properties": {
+        "type": {"const": "suggestions"},
+        "source": {"const": "suggestions"},
+        "control": {"const": "prefill"}
+      }
+    },
+    "quotes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "input", "output", "amount", "slippageBps", "routes"],
+      "properties": {
+        "type": {"const": "quotes"},
+        "input": {"enum": ["SOL", "USDC"]},
+        "output": {"enum": ["SOL", "USDC"]},
+        "amount": {"$ref": "#/$defs/decimal"},
+        "slippageBps": {"const": 50},
+        "routes": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["protocol", "expected", "minimum"],
+            "properties": {
+              "protocol": {"enum": ["coffer", "jupiter"]},
+              "expected": {"$ref": "#/$defs/decimal"},
+              "minimum": {"$ref": "#/$defs/decimal"}
+            }
+          }
+        }
+      },
+      "if": {"properties": {"input": {"const": "SOL"}}},
+      "then": {"properties": {"output": {"const": "USDC"}}},
+      "else": {"properties": {"output": {"const": "SOL"}}}
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "id", "chain", "account", "issuedAt", "blocks"],
+      "properties": {
+        "version": {"const": 1},
+        "id": {"$ref": "#/$defs/uuid"},
+        "chain": {"enum": ["solana", "avalanche"]},
+        "account": {"type": "string", "minLength": 1},
+        "issuedAt": {"type": "integer", "minimum": 0},
+        "blocks": {"type": "array"}
+      },
+      "if": {"properties": {"chain": {"const": "solana"}}},
+      "then": {
+        "properties": {
+          "account": {"$ref": "#/$defs/solanaAddress"},
+          "blocks": {
+            "items": {
+              "properties": {
+                "sources": {"$ref": "#/$defs/solanaSources"},
+                "tokens": {"items": {"properties": {"program": {"enum": ["native", "spl", "token2022"]}}}}
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "account": {"$ref": "#/$defs/evmAddress"},
+          "blocks": {
+            "items": {
+              "properties": {
+                "sources": {"$ref": "#/$defs/avalancheSources"},
+                "tokens": {"items": {"properties": {"program": {"enum": ["native", "erc20"]}}}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "solana-send": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "network",
+        "sender",
+        "recipient",
+        "amount",
+        "decimals",
+        "mint",
+        "source",
+        "destination",
+        "fee",
+        "program",
+        "createDestination",
+        "rent",
+        "message",
+        "lastValidBlockHeight"
+      ],
+      "properties": {
+        "id": {"$ref": "#/$defs/uuid"},
+        "network": {"const": "mainnet"},
+        "sender": {"$ref": "#/$defs/solanaAddress"},
+        "recipient": {"$ref": "#/$defs/solanaAddress"},
+        "amount": {"$ref": "#/$defs/positiveUnits"},
+        "decimals": {"type": "integer", "minimum": 0, "maximum": 19},
+        "mint": {"anyOf": [{"$ref": "#/$defs/solanaAddress"}, {"type": "null"}]},
+        "source": {"anyOf": [{"$ref": "#/$defs/solanaAddress"}, {"type": "null"}]},
+        "destination": {"anyOf": [{"$ref": "#/$defs/solanaAddress"}, {"type": "null"}]},
+        "fee": {"$ref": "#/$defs/positiveUnits"},
+        "program": {"enum": ["native", "spl", "token2022"]},
+        "createDestination": {"type": "boolean"},
+        "rent": {"$ref": "#/$defs/units"},
+        "message": {"type": "string", "pattern": "^[A-Za-z0-9+/]+={0,2}$"},
+        "lastValidBlockHeight": {"type": "integer", "minimum": 0}
+      },
+      "if": {"properties": {"program": {"const": "native"}}},
+      "then": {
+        "properties": {
+          "decimals": {"const": 9},
+          "mint": {"type": "null"},
+          "source": {"type": "null"},
+          "destination": {"type": "null"},
+          "createDestination": {"const": false},
+          "rent": {"const": "0"}
+        }
+      },
+      "else": {
+        "properties": {
+          "mint": {"$ref": "#/$defs/solanaAddress"},
+          "source": {"$ref": "#/$defs/solanaAddress"},
+          "destination": {"$ref": "#/$defs/solanaAddress"}
+        }
+      }
+    },
+    "avalanche-send": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chainId",
+        "from",
+        "to",
+        "value",
+        "data",
+        "kind",
+        "asset",
+        "token",
+        "recipient",
+        "amount",
+        "decimals",
+        "block",
+        "balance",
+        "nativeBalance",
+        "gasPrice",
+        "gasEstimate",
+        "feeWei",
+        "preflight"
+      ],
+      "properties": {
+        "chainId": {"const": 43114},
+        "from": {"$ref": "#/$defs/evmAddress"},
+        "to": {"$ref": "#/$defs/evmAddress"},
+        "value": {"$ref": "#/$defs/quantity"},
+        "data": {"type": "string", "pattern": "^0x([a-fA-F0-9]{2})*$"},
+        "kind": {"const": "avalanche-send"},
+        "asset": {"enum": ["AVAX", "USDC", "WAVAX", "ERC20"]},
+        "token": {"anyOf": [{"$ref": "#/$defs/evmAddress"}, {"type": "null"}]},
+        "recipient": {"$ref": "#/$defs/evmAddress"},
+        "amount": {"$ref": "#/$defs/positiveUnits"},
+        "decimals": {"type": "integer", "minimum": 0, "maximum": 255},
+        "block": {"type": "integer", "minimum": 0},
+        "balance": {"$ref": "#/$defs/units"},
+        "nativeBalance": {"$ref": "#/$defs/units"},
+        "gasPrice": {"$ref": "#/$defs/quantity"},
+        "gasEstimate": {"$ref": "#/$defs/quantity"},
+        "feeWei": {"$ref": "#/$defs/units"},
+        "preflight": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "funded", "simulated"],
+          "properties": {
+            "status": {"const": "simulated"},
+            "funded": {"const": true},
+            "simulated": {"const": true}
+          }
+        }
+      },
+      "if": {"properties": {"asset": {"const": "AVAX"}}},
+      "then": {
+        "properties": {"decimals": {"const": 18}, "token": {"type": "null"}, "data": {"const": "0x"}}
+      },
+      "else": {
+        "properties": {
+          "token": {"$ref": "#/$defs/evmAddress"},
+          "value": {"const": "0x0"},
+          "data": {"type": "string", "pattern": "^0xa9059cbb[0-9a-f]{128}$"}
+        }
+      }
+    },
+    "avalanche-swap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chainId",
+        "from",
+        "to",
+        "value",
+        "data",
+        "kind",
+        "tokenIn",
+        "tokenOut",
+        "amountIn",
+        "expectedOut",
+        "minOut",
+        "slippageBps",
+        "deadline",
+        "balance",
+        "blockNumber",
+        "gasPrice",
+        "gasEstimate",
+        "preflight"
+      ],
+      "properties": {
+        "chainId": {"const": 43114},
+        "from": {"$ref": "#/$defs/evmAddress"},
+        "to": {"$ref": "#/$defs/evmAddress"},
+        "value": {"$ref": "#/$defs/quantity"},
+        "data": {"type": "string", "pattern": "^0x([a-fA-F0-9]{2})*$"},
+        "kind": {"const": "avalanche-swap"},
+        "tokenIn": {"enum": ["AVAX", "WAVAX"]},
+        "tokenOut": {"const": "USDC"},
+        "amountIn": {"$ref": "#/$defs/positiveUnits"},
+        "expectedOut": {"$ref": "#/$defs/positiveUnits"},
+        "minOut": {"$ref": "#/$defs/positiveUnits"},
+        "slippageBps": {"type": "integer", "minimum": 0, "maximum": 500},
+        "deadline": {"type": "integer", "minimum": 0},
+        "balance": {"$ref": "#/$defs/units"},
+        "blockNumber": {"$ref": "#/$defs/quantity"},
+        "gasPrice": {"$ref": "#/$defs/quantity"},
+        "gasEstimate": {"anyOf": [{"$ref": "#/$defs/quantity"}, {"type": "null"}]},
+        "preflight": {
+          "enum": [
+            "insufficient-balance",
+            "insufficient-avax-for-gas",
+            "gas-estimated",
+            "gas-estimate-unavailable"
+          ]
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["chainId", "from", "to", "value", "data", "spender", "amount"],
+      "properties": {
+        "chainId": {"const": 43114},
+        "from": {"$ref": "#/$defs/evmAddress"},
+        "to": {"$ref": "#/$defs/evmAddress"},
+        "value": {"const": "0x0"},
+        "data": {"type": "string", "pattern": "^0x095ea7b3[0-9a-f]{128}$"},
+        "spender": {"$ref": "#/$defs/evmAddress"},
+        "amount": {"$ref": "#/$defs/units"}
+      }
+    },
+    "avalanche-aave": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chainId",
+        "from",
+        "to",
+        "value",
+        "data",
+        "kind",
+        "operation",
+        "asset",
+        "token",
+        "decimals",
+        "amount",
+        "block",
+        "balance",
+        "balanceKind",
+        "approval",
+        "approvalReset",
+        "risk",
+        "preflight"
+      ],
+      "properties": {
+        "chainId": {"const": 43114},
+        "from": {"$ref": "#/$defs/evmAddress"},
+        "to": {"$ref": "#/$defs/evmAddress"},
+        "value": {"const": "0x0"},
+        "data": {"type": "string", "pattern": "^0x([a-fA-F0-9]{2})*$"},
+        "kind": {"const": "avalanche-aave"},
+        "operation": {"enum": ["supply", "withdraw", "borrow", "repay"]},
+        "asset": {"enum": ["USDC", "WAVAX"]},
+        "token": {"$ref": "#/$defs/evmAddress"},
+        "decimals": {"enum": [6, 18]},
+        "amount": {"$ref": "#/$defs/positiveUnits"},
+        "block": {"type": "integer", "minimum": 0},
+        "balance": {"$ref": "#/$defs/units"},
+        "balanceKind": {"enum": ["wallet", "reserveLiquidity", "supplied"]},
+        "approval": {"anyOf": [{"$ref": "#/$defs/approval"}, {"type": "null"}]},
+        "approvalReset": {"anyOf": [{"$ref": "#/$defs/approval"}, {"type": "null"}]},
+        "risk": {"type": "string", "minLength": 1},
+        "preflight": {
+          "enum": [
+            "insufficient-balance",
+            "allowance-reset-required",
+            "approval-required",
+            "balance-and-allowance-checked",
+            "balance-and-risk-checked"
+          ]
+        },
+        "variableDebt": {"$ref": "#/$defs/units"},
+        "allowanceHex": {"type": "string", "pattern": "^0x[0-9a-f]{64}$"},
+        "priceUsd8": {"$ref": "#/$defs/units"},
+        "estimatedHealthFloor": {"anyOf": [{"$ref": "#/$defs/decimal"}, {"type": "null"}]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"operation": {"const": "repay"}}},
+          "then": {"required": ["variableDebt"]}
+        },
+        {
+          "if": {"properties": {"operation": {"enum": ["supply", "repay"]}}},
+          "then": {"required": ["allowanceHex"]},
+          "else": {"required": ["priceUsd8", "estimatedHealthFloor"]}
+        }
+      ]
+    },
+    "walletOpenRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "uiVersion", "storageVersion", "session"],
+      "properties": {
+        "event": {"const": "wallet_open"},
+        "uiVersion": {"type": "integer", "const": 1},
+        "storageVersion": {"type": "integer", "const": 1},
+        "session": {"$ref": "#/$defs/uuid"},
+        "chain": {"enum": ["solana", "avalanche"], "default": "solana"},
+        "evm_address": {
+          "allOf": [
+            {"$ref": "#/$defs/evmAddress"},
+            {"not": {"const": "0x0000000000000000000000000000000000000000"}}
+          ]
+        },
+        "locale": {"enum": ["en", "ru"], "default": "en"}
+      },
+      "if": {"properties": {"chain": {"const": "avalanche"}}, "required": ["chain"]},
+      "then": {"required": ["evm_address"]},
+      "else": {"not": {"required": ["evm_address"]}},
+      "examples": [
+        {
+          "event": "wallet_open",
+          "uiVersion": 1,
+          "storageVersion": 1,
+          "session": "7df217dc-d131-4f34-8148-6abc3ae50000"
+        },
+        {
+          "event": "wallet_open",
+          "uiVersion": 1,
+          "storageVersion": 1,
+          "session": "7df217dc-d131-4f34-8148-6abc3ae50000",
+          "chain": "avalanche",
+          "evm_address": "0x1111111111111111111111111111111111111111",
+          "locale": "ru"
+        }
+      ]
+    },
+    "priceChanges": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "periodHours", "items"],
+      "properties": {
+        "type": {"const": "priceChanges"},
+        "periodHours": {"const": 24},
+        "items": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 30,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["asset", "priceThenUsd", "thenAt", "changePct"],
+            "properties": {
+              "asset": {
+                "anyOf": [
+                  {"type": "null"},
+                  {"$ref": "#/$defs/solanaAddress"},
+                  {"$ref": "#/$defs/evmAddress"}
+                ]
+              },
+              "priceThenUsd": {"$ref": "#/$defs/decimal"},
+              "thenAt": {"type": "integer", "minimum": 0},
+              "changePct": {"type": "number"}
+            }
+          }
+        }
+      }
+    },
+    "opportunities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "source", "asOf", "items"],
+      "properties": {
+        "type": {"const": "opportunities"},
+        "source": {"const": "defillama"},
+        "asOf": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "items": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["protocol", "category", "symbol", "apyPct", "tvlUsd", "pool", "held"],
+            "properties": {
+              "protocol": {"type": "string", "minLength": 1},
+              "category": {"enum": ["lending", "dex"]},
+              "symbol": {"type": "string", "minLength": 1},
+              "apyPct": {"type": "number", "exclusiveMinimum": 0, "maximum": 100},
+              "tvlUsd": {"type": "number", "minimum": 250000, "maximum": 1000000000000},
+              "pool": {"$ref": "#/$defs/uuid"},
+              "held": {"type": "boolean"}
+            }
+          },
+          "allOf": [
+            {
+              "contains": {"properties": {"category": {"const": "dex"}}},
+              "minContains": 0,
+              "maxContains": 2
+            },
+            {
+              "contains": {"properties": {"category": {"const": "lending"}}},
+              "minContains": 0,
+              "maxContains": 2
+            }
+          ]
+        }
+      }
+    },
+    "welcomeBlocks": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": false,
+      "prefixItems": [
+        {"$ref": "#/$defs/text"},
+        {"$ref": "#/$defs/portfolio"},
+        {"$ref": "#/$defs/positions"},
+        {"$ref": "#/$defs/priceChanges"},
+        {"$ref": "#/$defs/opportunities"}
+      ]
+    },
+    "chatBlocks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "prefixItems": [{"$ref": "#/$defs/text"}],
+      "items": {
+        "oneOf": [
+          {"$ref": "#/$defs/portfolio"},
+          {"$ref": "#/$defs/positions"},
+          {"$ref": "#/$defs/transaction"},
+          {"$ref": "#/$defs/builder"},
+          {"$ref": "#/$defs/suggestions"},
+          {"$ref": "#/$defs/quotes"}
+        ]
+      },
+      "allOf": [
+        {
+          "contains": {"properties": {"type": {"const": "portfolio"}}},
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": {"properties": {"type": {"const": "positions"}}},
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": {"properties": {"type": {"const": "transaction"}}},
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": {"properties": {"type": {"const": "builder"}}},
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": {"properties": {"type": {"const": "suggestions"}}},
+          "minContains": 0,
+          "maxContains": 1
+        },
+        {
+          "contains": {"properties": {"type": {"const": "quotes"}}},
+          "minContains": 0,
+          "maxContains": 1
+        }
+      ]
+    }
+  }
+}
