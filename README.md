@@ -2,12 +2,14 @@
 
 Standalone Rust service for the Waillet Chrome extension. It has its own process, database, Docker project and credentials. CWallet wire identifiers remain stable for existing clients. [Research and decisions](RESEARCH.md) cover custody, Solana mainnet, Avalanche C-Chain, provider selection, protocol sources and planned coverage. The client lives in a separate repository. No wallet credentials belong here.
 
+Production at **`https://waillet-be.coffer.so`** uses Venice with `deepseek-v4-1-flash-1214`. See [server setup and deployment](deploy/README.md) and [Venice costs and limits](deploy/INFERENCE.md).
+
 ## Quick start on macOS
 
-Use Docker Desktop with Compose 2.24 or newer. For hosted inference, [configure OpenRouter](#cloud-credentials) before the first launch. For on-device inference, install [Ollama](https://ollama.com/download/mac). No native Rust, PostgreSQL, wallet extension or blockchain funds are needed to run the Docker stack.
+Use Docker Desktop with Compose 2.24 or newer. For hosted inference, configure [OpenRouter or Venice](#cloud-credentials) before the first launch. For on-device inference, install [Ollama](https://ollama.com/download/mac). No native Rust, PostgreSQL, wallet extension or blockchain funds are needed to run the Docker stack.
 
 ```sh
-git clone --branch feature/waillet-inference git@github.com:coffer-so/waillet-backend.git
+git clone --branch main git@github.com:coffer-so/waillet-backend.git
 cd waillet-backend
 open -a Docker
 docker info
@@ -15,23 +17,26 @@ docker info
 ./waillet smoke
 ```
 
-Wait for Docker Desktop to finish starting before running the last three commands. In an existing checkout, run them from its root. The launcher builds the Rust image, starts an isolated PostgreSQL database and API, and enables the Telegram watcher if both private files exist. With a private `server/.env`, the API calls OpenRouter. Without that file the default is Ollama. In Ollama mode the launcher reuses the local process or starts one on loopback and downloads the model if absent (several GB). Docker Desktop connects to it through the host gateway.
+Wait for Docker Desktop to finish starting before running the last three commands. In an existing checkout, run them from its root. The launcher builds the Rust image, starts an isolated PostgreSQL database and API, and enables the Telegram watcher if both private files exist. Without an explicit selection, a private `server/.env` selects OpenRouter. Without that file the default is Ollama. In Ollama mode the launcher reuses the local process or starts one on loopback and downloads the model if absent (several GB). Docker Desktop connects to it through the host gateway.
 
 Point the separate wallet at **`http://127.0.0.1:8787`**. The client should use the versioned [wallet API](#api). No model key belongs in the wallet.
 
 | Command | Expected result |
 |---|---|
-| `./waillet up` | Select OpenRouter when `server/.env` exists, otherwise Ollama |
+| `./waillet up` | Use the configured provider, defaulting to OpenRouter with `server/.env` or Ollama without it |
 | `./waillet up ollama` | Select local `qwen3.5:4b-q4_K_M` even with OpenRouter configured |
 | `./waillet up ollama MODEL_ID` | Run another installed or pullable Ollama model |
 | `./waillet up openrouter` | Select OpenRouter with `deepseek/deepseek-v4.1-flash` |
 | `./waillet up openrouter MODEL_ID` | Select another [OpenRouter model](https://openrouter.ai/models) |
+| `./waillet up venice` | Use Venice with `deepseek-v4-1-flash-1214` |
 | `./waillet up venice MODEL_ID` | Select a [Venice text model](https://docs.venice.ai/api-reference/endpoint/models/list) available to the account |
 | `./waillet status` | Container health, API readiness and selected profile |
 | `./waillet smoke` | Exercise one real model request using a disposable identity |
 | `./waillet logs api` | Last 60 API log entries. Also accepts `db` and `telegram` |
 | `./waillet stop` | Stop Waillet containers, keeping volumes and the host Ollama process |
 | `./waillet test` | Run native checks with the [development prerequisites](#verification) |
+
+To persist a local provider, add one literal line to the root `.env` and run `./waillet up`. Choose `WAILLET_PROVIDER=openrouter`, `WAILLET_PROVIDER=venice` or `WAILLET_PROVIDER=ollama`. Keep any Telegram settings intact. The launcher checks the command argument first, then the exported `WAILLET_PROVIDER`, the root `.env` and finally automatic selection.
 
 Run the same `up` command again after a code update or credential rotation. Switching providers affects all wallets. API restarts invalidate tokens and require a new signed login. PostgreSQL retains the current conversations and token counters. A configured cloud provider receives chat context and relevant public wallet data over HTTPS. No automatic fallback sends local prompts to the cloud.
 
@@ -60,7 +65,7 @@ vi -n server/.env
 
 Set just `OPENROUTER_API_KEY=` followed by the unquoted key on that line. No shell expansion, comments or other settings are supported. The file stays local and is ignored by Git and the Docker build. Only the empty example belongs in Git. Never put model keys in the root Compose `.env`, `api.env`, command arguments or shell history. Keep `server/.env` private, including editor backups. Run `./waillet up` again after key rotation.
 
-For an explicit `./waillet up openrouter` without `server/.env`, the launcher first checks `~/.config/waillet/openrouter_api_key`. For Venice use `~/.config/waillet/venice_api_key` and `./waillet up venice MODEL_ID`. These alternative files contain the raw API key alone. Create the directory with mode 0700 and the file with mode 0600. A subscription alone does not provide API authentication. Compose mounts only the selected file as a read-only secret in the API container, with the owner's UID. Neither PostgreSQL nor Telegram receives it. An explicit `./waillet up ollama` mounts no provider file.
+For an explicit `./waillet up openrouter` without `server/.env`, the launcher first checks `~/.config/waillet/openrouter_api_key`. For Venice use `~/.config/waillet/venice_api_key` and `./waillet up venice`. These alternative files contain the raw API key alone. Create the directory with mode 0700 and the file with mode 0600. A subscription alone does not provide API authentication. Compose mounts only the selected file as a read-only secret in the API container, with the owner's UID. Neither PostgreSQL nor Telegram receives it. An explicit `./waillet up ollama` mounts no provider file.
 
 On a Mac with an existing **T3 Code OpenRouter** Keychain entry for the current account, skip the file setup and run `./waillet up openrouter`. A dedicated file takes precedence. The launcher streams Keychain output through Docker stdin into a one-use named pipe created **inside** the API container on private tmpfs. The Rust API reads the key at startup, then the pipe is unlinked. No key is placed in Compose configuration, Docker environment variables, images or the repository. After a container restart in Keychain mode, rerun `./waillet up openrouter` to supply the key again. A dedicated file supports unattended container restarts.
 
@@ -129,7 +134,7 @@ export DATABASE_URL=postgresql:///cwallet
 cargo run --locked
 ```
 
-With the default profile, have Ollama running locally with `qwen3.5:4b-q4_K_M` installed. A deterministic balance, quote, position or action request does not need a model. Health check with `curl --fail -i http://127.0.0.1:8787/health`. Expect 204. No public deployment, reverse proxy, browser store publication or production credentials are configured.
+With the default profile, have Ollama running locally with `qwen3.5:4b-q4_K_M` installed. A deterministic balance, quote, position or action request does not need a model. Health check with `curl --fail -i http://127.0.0.1:8787/health`. Expect 204. This local launch does not configure a public deployment, reverse proxy, browser store publication or production credentials.
 
 ## Change the model for everyone
 
@@ -145,10 +150,9 @@ The table lists native credential names. Native OpenRouter and Venice launches a
 | openrouter | OPENROUTER_ENV_FILE, OPENROUTER_API_KEY_FILE or OPENROUTER_API_KEY | Chat Completions |
 | venice | VENICE_API_KEY_FILE or VENICE_API_KEY | Chat Completions without extra system prompt |
 | gemini | GEMINI_API_KEY | Google compatibility endpoint |
-| xai | XAI_API_KEY | Chat Completions |
 | compatible | CWALLET_PROVIDER_KEY and a complete HTTPS endpoint field | OpenAI-compatible Chat Completions |
 
-Each provider receives the current prompt, bounded recent context, relevant knowledge snippets and applicable public wallet data. Provider-side retention policies apply. No external thread IDs are used. Consumer subscriptions are not shared by this service. Provider contracts and API support differ. Ollama and OpenRouter were exercised end to end. Venice and the other cloud adapters were exercised with fixtures. Optional VYBE_API_KEY enables indexed positions. CWALLET_RPC_URL selects the backend's trusted mainnet endpoint.
+Each provider receives the current prompt, bounded recent context, relevant knowledge snippets and applicable public wallet data. Provider-side retention policies apply. No external thread IDs are used. Provider contracts and API support differ. Ollama and OpenRouter were exercised end to end. Venice and the other cloud adapters were exercised with fixtures. Optional VYBE_API_KEY enables indexed positions. CWALLET_RPC_URL selects the backend's trusted mainnet endpoint.
 
 ## API
 

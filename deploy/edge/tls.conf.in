@@ -1,0 +1,93 @@
+limit_req_zone $binary_remote_addr zone=waillet_api:1m rate=5r/s;
+limit_req_zone $binary_remote_addr zone=waillet_release:1m rate=3r/m;
+limit_conn_zone $binary_remote_addr zone=waillet_conn:1m;
+geo $realip_remote_addr $waillet_loopback {
+    default 0;
+    127.0.0.1 1;
+    ::1 1;
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_reject_handshake on;
+    access_log off;
+    error_log /dev/null;
+    return 421;
+}
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name @HOST@;
+    ssl_certificate /etc/letsencrypt/live/@HOST@/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/@HOST@/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    server_tokens off;
+    access_log /var/log/nginx/waillet.log waillet;
+    error_log /dev/null;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Cache-Control "no-store" always;
+    proxy_hide_header Cache-Control;
+    if ($host != @HOST@) { return 421; }
+    if ($ssl_server_name != @HOST@) { return 421; }
+    if ($request_uri != $uri) { return 404; }
+
+    real_ip_header CF-Connecting-IP;
+    real_ip_recursive off;
+@CLOUDFLARE@
+    # Only a trusted peer with a parseable header can change the client IP.
+    # Loopback probes cannot supply a trusted forwarding header.
+    set $waillet_allowed $waillet_loopback;
+    if ($realip_remote_addr != $remote_addr) { set $waillet_allowed 1; }
+    if ($waillet_allowed = 0) { return 403; }
+
+    limit_conn waillet_conn 12;
+    limit_conn_status 429;
+    limit_req zone=waillet_api burst=12 nodelay;
+    limit_req_status 429;
+    client_header_timeout 10s;
+    client_body_timeout 20s;
+    client_body_buffer_size 24k;
+    client_max_body_size 4096;
+    keepalive_timeout 20s;
+    send_timeout 30s;
+    proxy_connect_timeout 3s;
+    proxy_read_timeout 50s;
+    proxy_send_timeout 30s;
+    proxy_http_version 1.1;
+    proxy_pass_request_headers off;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Content-Type $http_content_type;
+    proxy_set_header Content-Encoding $http_content_encoding;
+    proxy_set_header Connection "";
+    proxy_cache off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        limit_except GET { deny all; }
+        root /var/www/waillet-acme;
+        try_files $uri =404;
+    }
+    location ~ ^/(health|ready|v1/wallet)$ {
+        limit_except GET { deny all; }
+        proxy_pass http://127.0.0.1:8787;
+    }
+    location ~ ^/v1/(challenge|login|chat|reset)$ {
+        limit_except POST { deny all; }
+        proxy_pass http://127.0.0.1:8787;
+    }
+    location = /_waillet/deploy {
+        limit_except POST { deny all; }
+        limit_req zone=waillet_release burst=2 nodelay;
+        client_max_body_size 48m;
+        proxy_read_timeout 165s;
+        proxy_request_buffering off;
+        proxy_pass http://127.0.0.1:9714;
+    }
+    location / { return 404; }
+}

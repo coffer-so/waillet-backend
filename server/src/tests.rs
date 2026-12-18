@@ -1,12 +1,14 @@
 use super::*;
 use axum::{
     body::{to_bytes, Body},
+    extract::ConnectInfo,
     http::Request,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ed25519_dalek::{Signer, SigningKey};
 use model::{Profile, Wire};
 use solana_pubkey::Pubkey;
+use std::net::SocketAddr;
 use tower::ServiceExt;
 
 const SOL: &str = "So11111111111111111111111111111111111111112";
@@ -401,6 +403,58 @@ async fn proof(r: &Router, i: u8, device: Uuid) -> Value {
 }
 
 #[tokio::test]
+async fn proxy_routes_reject_missing_identity_and_isolate_visitors_before_wallet_auth() {
+    // All requests below fail before database or chain access.
+    let api = routes(Arc::new(Api {
+        services: services().await,
+        memory: Memory::new(),
+        trusted_proxy: Some("192.0.2.1".parse().unwrap()),
+        store: Store {
+            pool: sqlx::PgPool::connect_lazy("postgresql:///unused").unwrap(),
+            key: vec![0; 32],
+        },
+    }));
+    let get = |peer: &str, source: Option<&str>| {
+        let mut request =
+            Request::get("/v1/wallet").extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        if let Some(ip) = source {
+            request = request.header("x-real-ip", ip);
+        }
+        api.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let missing_peer = Request::get("/v1/wallet")
+        .header("x-real-ip", "203.0.113.1")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        api.clone().oneshot(missing_peer).await.unwrap().status(),
+        503
+    );
+    let proxy = "192.0.2.1:8080";
+    assert_eq!(get(proxy, None).await.unwrap().status(), 400);
+    assert_eq!(get(proxy, Some("bad")).await.unwrap().status(), 400);
+    for _ in 0..30 {
+        assert_eq!(get(proxy, Some("203.0.113.1")).await.unwrap().status(), 401);
+        assert_eq!(
+            get("192.0.2.2:8080", Some("203.0.113.2"))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    assert_eq!(get(proxy, Some("203.0.113.1")).await.unwrap().status(), 429);
+    assert_eq!(get(proxy, Some("203.0.113.2")).await.unwrap().status(), 401);
+    assert_eq!(
+        get("192.0.2.2:8080", Some("203.0.113.3"))
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+}
+
+#[tokio::test]
 async fn postgres_authentication_and_isolation() {
     let url = std::env::var("CWALLET_TEST_DATABASE_URL")
         .expect("Use ./check.sh for the temporary database");
@@ -567,14 +621,7 @@ async fn postgres_authentication_and_isolation() {
 
 #[test]
 fn profiles_and_offline_secrets() {
-    for p in [
-        "openai",
-        "anthropic",
-        "gemini",
-        "xai",
-        "openrouter",
-        "compatible",
-    ] {
+    for p in ["openai", "anthropic", "gemini", "openrouter", "compatible"] {
         let text = format!(
             "provider='{p}'\nmodel='test'\nendpoint='https://gateway.invalid/v1/chat/completions'"
         );

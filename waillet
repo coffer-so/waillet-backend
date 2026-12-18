@@ -9,8 +9,6 @@ compose=("${base[@]}")
 keychain=false
 telegram=false
 router_env="$PWD/server/.env"
-default_provider=ollama
-if [[ -e "$router_env" || -L "$router_env" ]]; then default_provider=openrouter; fi
 
 usage() {
     cat <<'HELP'
@@ -20,11 +18,32 @@ usage() {
 ./waillet logs [api|db|telegram]                  Recent service events
 ./waillet stop                                   Stop services and keep all data
 ./waillet test                                   Native tests, lint and proofs
-Default provider is OpenRouter with server/.env, otherwise Ollama.
+Set WAILLET_PROVIDER to ollama, openrouter or venice in the root .env.
+Priority is CLI, exported WAILLET_PROVIDER, then root .env.
+Without a selection, server/.env enables OpenRouter, otherwise Ollama runs.
 HELP
 }
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+
+default_provider() {
+    local selected=""
+    if [[ -e .env || -L .env ]]; then
+        [[ -f .env && ! -L .env ]] || fail 'Invalid root .env file.'
+        # Read only one literal selector. Never source the Compose file.
+        selected=$(LC_ALL=C awk '
+            /^[[:space:]]*(export[[:space:]]+)?WAILLET_PROVIDER([^[:alnum:]_]|$)/ {
+                sub(/\r$/, "")
+                if (++seen != 1 || !/^WAILLET_PROVIDER=[a-z-]+$/) exit 1
+                sub(/^WAILLET_PROVIDER=/, "")
+                print
+            }
+        ' .env) || fail 'Expected one literal WAILLET_PROVIDER in the root .env.'
+    fi
+    if [[ -n "$selected" ]]; then printf '%s\n' "$selected"
+    elif [[ -e "$router_env" || -L "$router_env" ]]; then echo openrouter
+    else echo ollama; fi
+}
 
 check_local_engine() {
     local endpoint
@@ -60,7 +79,7 @@ select_provider() {
     case "$1" in
         ollama) WAILLET_MODEL=${2:-qwen3.5:4b-q4_K_M} ;;
         openrouter) WAILLET_MODEL=${2:-deepseek/deepseek-v4.1-flash} ;;
-        venice) [[ -n "$2" ]] || fail 'Pass a Venice text model ID.' ;;
+        venice) WAILLET_MODEL=${2:-deepseek-v4-1-flash-1214} ;;
         *) fail 'Unknown provider. Use ollama, openrouter or venice.' ;;
     esac
     [[ "$WAILLET_MODEL" =~ ^[[:alnum:]_~][[:alnum:]_.:/~+-]*$ ]] || fail 'Invalid model ID.'
@@ -69,7 +88,7 @@ select_provider() {
         return
     fi
     export WAILLET_KEY_PATH="$config/${1}_api_key"
-    if [[ "$1" == openrouter && "$default_provider" == openrouter ]]; then
+    if [[ "$1" == openrouter && ( -e "$router_env" || -L "$router_env" ) ]]; then
         WAILLET_KEY_PATH="$router_env"
     fi
     if [[ -e "$WAILLET_KEY_PATH" || -L "$WAILLET_KEY_PATH" ]]; then
@@ -139,7 +158,10 @@ case "${1:-help}" in
     up)
         [[ $# -le 3 ]] || fail 'Too many arguments.'
         check_local_engine
-        select_provider "${2:-$default_provider}" "${3:-}"
+        if [[ $# -ge 2 ]]; then provider=$2
+        elif [[ -n "${WAILLET_PROVIDER+x}" ]]; then provider=$WAILLET_PROVIDER
+        else provider=$(default_provider); fi
+        select_provider "$provider" "${3:-}"
         start_stack ;;
     status) check_local_engine; status ;;
     smoke) check_local_engine; "${base[@]}" exec -T api waillet-smoke ;;

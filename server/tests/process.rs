@@ -48,12 +48,42 @@ fn rejects_bad_configuration_without_printing_values() {
 }
 
 #[test]
+fn proxy_configuration_rejects_nonliteral_and_ambiguous_values() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    for value in [
+        OsStr::new(""),
+        OsStr::new("secret-canary.invalid"),
+        OsStr::new("172.18.0.0/16"),
+        OsStr::new("127.0.0.1,172.18.0.1"),
+        OsStr::from_bytes(b"secret-canary\xff"),
+    ] {
+        let out = api()
+            .env("WAILLET_TRUSTED_PROXY_IP", value)
+            .arg("--check-provider")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("canary"));
+    }
+    for value in ["127.0.0.1", "172.18.0.1", "2001:db8::1"] {
+        assert!(api()
+            .env("WAILLET_TRUSTED_PROXY_IP", value)
+            .arg("--check-provider")
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
+#[test]
 fn readiness_and_graceful_shutdown() {
     let mut service = api();
     service.env(
         "WAILLET_OLLAMA_URL",
         "http://host.docker.internal:11434/api/chat",
     );
+    service.env("WAILLET_TRUSTED_PROXY_IP", "127.0.0.1");
     verify_lifecycle(service, "-TERM");
 }
 
@@ -157,4 +187,29 @@ fn verify_lifecycle(mut service: Command, signal: &str) {
     let logs = String::from_utf8(result.stdout).unwrap();
     assert!(logs.contains("startup") && logs.contains("shutdown"));
     assert!(!probe());
+}
+
+#[test]
+fn cloud_preflight_runs_without_database_and_never_echoes_credentials() {
+    let path = std::env::temp_dir().join(format!("waillet-{}", uuid::Uuid::new_v4()));
+    let mut cmd = api();
+    cmd.arg("--check-provider")
+        .env("WAILLET_PROVIDER", "venice")
+        .env("WAILLET_MODEL", "deepseek-v4-1-flash-1214")
+        .env("VENICE_API_KEY_FILE", &path);
+    for bad in ["", "invalid credential-canary"] {
+        std::fs::write(&path, bad).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().trim(),
+            "Invalid provider configuration. Check the selected profile and credential file."
+        );
+    }
+    std::fs::write(&path, "credential-canary").unwrap();
+    let out = cmd.output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }

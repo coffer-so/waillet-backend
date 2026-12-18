@@ -1,0 +1,24 @@
+# Dedicated origin. Exclude client IPs, paths, query strings, cookies and headers.
+log_format waillet '$time_iso8601 $request_method $status $request_time';
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    access_log off;
+    error_log /dev/null;
+    return 404;
+}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name @HOST@;
+    server_tokens off;
+    access_log off;
+    error_log /dev/null;
+    location ^~ /.well-known/acme-challenge/ {
+        limit_except GET { deny all; }
+        root /var/www/waillet-acme;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}

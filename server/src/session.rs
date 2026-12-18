@@ -1,8 +1,12 @@
-use crate::{Failure, Result};
+use crate::{App, Failure, Result};
+use axum::{
+    extract::{ConnectInfo, FromRequestParts},
+    http::{request::Parts, HeaderMap},
+};
 
 use std::{
     collections::VecDeque,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -11,6 +15,51 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 const DAY: Duration = Duration::from_secs(86_400);
 const MINUTE: Duration = Duration::from_secs(60);
 type Calls = VecDeque<(Instant, IpAddr, Option<String>)>;
+
+fn single_ip(raw: &str) -> Result<IpAddr> {
+    let ip = raw
+        .parse::<IpAddr>()
+        .map_err(|_| Failure::Invalid)?
+        .to_canonical();
+    if ip.is_unspecified() || ip.is_multicast() || ip == std::net::Ipv4Addr::BROADCAST {
+        return Err(Failure::Invalid);
+    }
+    Ok(ip)
+}
+
+pub(super) fn trusted_proxy() -> Result<Option<IpAddr>> {
+    std::env::var_os("WAILLET_TRUSTED_PROXY_IP")
+        .map(|value| single_ip(value.to_str().ok_or(Failure::Invalid)?))
+        .transpose()
+}
+
+// Only the exact socket peer may supply X-Real-IP. The proxy must replace
+// the incoming header after authenticating the edge that provided it.
+fn visitor_ip(peer: IpAddr, trusted: Option<IpAddr>, headers: &HeaderMap) -> Result<IpAddr> {
+    let peer = peer.to_canonical();
+    if trusted != Some(peer) {
+        return Ok(peer);
+    }
+    let mut values = headers.get_all("x-real-ip").iter();
+    let value = values.next().ok_or(Failure::Invalid)?;
+    if values.next().is_some() {
+        return Err(Failure::Invalid);
+    }
+    single_ip(value.to_str().map_err(|_| Failure::Invalid)?)
+}
+
+pub(super) struct Visitor(pub IpAddr);
+
+impl FromRequestParts<App> for Visitor {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, state: &App) -> Result<Self> {
+        let ConnectInfo(peer) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        visitor_ip(peer.ip(), state.trusted_proxy, &parts.headers).map(Self)
+    }
+}
 
 pub(super) struct Memory {
     chat: Mutex<Calls>,
@@ -29,7 +78,6 @@ impl Memory {
         }
     }
 
-    // Only the socket peer counts. A reverse proxy must also enforce its own client limit.
     pub fn reserve(&self, ip: IpAddr, address: Option<&str>) -> Result<SemaphorePermit<'_>> {
         let chat = address.is_some();
         let (slots, requests, budget, burst, per_ip, window) = if chat {
@@ -75,6 +123,69 @@ mod tests {
 
     fn peer(n: u8) -> IpAddr {
         [192, 0, 2, n].into()
+    }
+
+    #[test]
+    fn proxy_accepts_only_one_literal_ip_from_the_configured_peer() {
+        let proxy = peer(1);
+        let mut headers = HeaderMap::new();
+        for field in ["forwarded", "x-forwarded-for", "cf-connecting-ip"] {
+            headers.insert(field, "203.0.113.8".parse().unwrap());
+        }
+        let from_proxy = |h: &HeaderMap| visitor_ip(proxy, Some(proxy), h);
+        assert!(from_proxy(&headers).is_err());
+        for malformed in [
+            "",
+            " 192.0.2.3",
+            "192.0.2.3 ",
+            "192.0.2.3, 192.0.2.4",
+            "visitor.invalid",
+            "192.0.2.3:1234",
+            "[2001:db8::1]",
+            "192.0.2.0/24",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "ff02::1",
+            "::ffff:0.0.0.0",
+        ] {
+            headers.insert("x-real-ip", malformed.parse().unwrap());
+            assert!(matches!(from_proxy(&headers), Err(Failure::Invalid)));
+        }
+        headers.insert(
+            "x-real-ip",
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert!(from_proxy(&headers).is_err());
+        headers.insert("x-real-ip", "::ffff:192.0.2.3".parse().unwrap());
+        assert_eq!(from_proxy(&headers).unwrap(), peer(3));
+        assert_eq!(
+            visitor_ip("::ffff:192.0.2.1".parse().unwrap(), Some(proxy), &headers).unwrap(),
+            peer(3)
+        );
+        headers.append("X-Real-IP", "192.0.2.3".parse().unwrap());
+        assert!(from_proxy(&headers).is_err());
+        assert_eq!(visitor_ip(proxy, None, &headers).unwrap(), proxy);
+        assert_eq!(visitor_ip(peer(2), Some(proxy), &headers).unwrap(), peer(2));
+    }
+
+    #[test]
+    fn proxy_chat_quotas_follow_network_and_wallet_independently() {
+        let memory = Memory::new();
+        let proxy = peer(1);
+        let allowed = |ip: &str, owner: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-real-ip", ip.parse().unwrap());
+            let visitor = visitor_ip(proxy, Some(proxy), &headers).unwrap();
+            memory.reserve(visitor, Some(owner)).is_ok()
+        };
+        for _ in 0..5 {
+            assert!(allowed("2001:db8::1", "first"));
+        }
+        assert!(!allowed("2001:db8::2", "second"));
+        assert!(!allowed("2001:db8:1::1", "first"));
+        assert!(allowed("2001:db8:1::1", "second"));
     }
 
     #[test]

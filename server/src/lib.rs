@@ -10,7 +10,7 @@ mod usage;
 
 use auth::{Identity, Proof, Store};
 use axum::{
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -19,14 +19,15 @@ use axum::{
 use chain::address;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use session::Memory;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use session::{Memory, Visitor};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 use upstream::Services;
 use uuid::Uuid;
 
 struct Api {
     services: Services,
     memory: Memory,
+    trusted_proxy: Option<IpAddr>,
     store: Store,
 }
 type App = Arc<Api>;
@@ -74,37 +75,21 @@ struct Question {
     evm_address: Option<String>,
 }
 
-async fn challenge(
-    State(s): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(id): Json<Identity>,
-) -> Reply {
-    let _slot = s.memory.reserve(peer.ip(), None)?;
+async fn challenge(State(s): State<App>, Visitor(ip): Visitor, Json(id): Json<Identity>) -> Reply {
+    let _slot = s.memory.reserve(ip, None)?;
     Ok(Json(json!({"nonce":s.store.challenge(id).await?})))
 }
-async fn login(
-    State(s): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(proof): Json<Proof>,
-) -> Reply {
-    let _slot = s.memory.reserve(peer.ip(), None)?;
+async fn login(State(s): State<App>, Visitor(ip): Visitor, Json(proof): Json<Proof>) -> Reply {
+    let _slot = s.memory.reserve(ip, None)?;
     Ok(Json(s.store.login(proof).await?))
 }
-async fn reset(
-    State(s): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Reply {
-    let _slot = s.memory.reserve(peer.ip(), None)?;
+async fn reset(State(s): State<App>, Visitor(ip): Visitor, headers: HeaderMap) -> Reply {
+    let _slot = s.memory.reserve(ip, None)?;
     let c = s.store.claims(&headers)?;
     Ok(Json(json!({"session":s.store.current(&c,true).await?.id})))
 }
-async fn wallet(
-    State(s): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Reply {
-    let _slot = s.memory.reserve(peer.ip(), None)?;
+async fn wallet(State(s): State<App>, Visitor(ip): Visitor, headers: HeaderMap) -> Reply {
+    let _slot = s.memory.reserve(ip, None)?;
     let c = s.store.claims(&headers)?;
     let assets = s.services.balances(&address(&c.sub)?).await?;
     Ok(Json(
@@ -113,7 +98,7 @@ async fn wallet(
 }
 async fn chat(
     State(s): State<App>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Visitor(ip): Visitor,
     headers: HeaderMap,
     Json(q): Json<Question>,
 ) -> Reply {
@@ -136,7 +121,7 @@ async fn chat(
     if text.is_empty() || text.encode_utf16().count() > 1024 || agent::sensitive(text) {
         return Err(Failure::Invalid);
     }
-    let _slot = s.memory.reserve(peer.ip(), Some(&c.sub))?;
+    let _slot = s.memory.reserve(ip, Some(&c.sub))?;
     let convo = s.store.current(&c, false).await?;
     if q.session != convo.id {
         return Err(Failure::Conflict);
@@ -201,6 +186,7 @@ fn token_limit(value: Option<&str>) -> Result<u64> {
 }
 
 async fn connect(database_url: &str, mut services: Services) -> Result<App> {
+    let trusted_proxy = session::trusted_proxy()?;
     let limit = token_limit(std::env::var("WAILLET_DAILY_TOKEN_LIMIT").ok().as_deref())?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(6)
@@ -217,6 +203,7 @@ async fn connect(database_url: &str, mut services: Services) -> Result<App> {
     let state = Arc::new(Api {
         services,
         memory: Memory::new(),
+        trusted_proxy,
         store: Store { pool, key },
     });
     spawn_sweep(Arc::downgrade(&state), Duration::from_secs(60));
@@ -233,6 +220,13 @@ fn spawn_sweep(weak: std::sync::Weak<Api>, interval: Duration) -> tokio::task::J
             tokio::time::sleep(interval).await;
         }
     })
+}
+
+/// Validate proxy and provider configuration before opening listeners or touching the database.
+pub fn check_provider(config: &str) -> std::io::Result<()> {
+    session::trusted_proxy()
+        .map_err(|_| std::io::Error::other("Invalid WAILLET_TRUSTED_PROXY_IP"))?;
+    model::Profile::load(config).map(drop)
 }
 
 pub async fn app(database_url: &str, config: &str) -> std::io::Result<Router> {

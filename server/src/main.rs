@@ -41,11 +41,13 @@ fn bind_address() -> io::Result<SocketAddr> {
         .map_err(|_| io::Error::other("Invalid WAILLET_BIND"))
 }
 
+fn read_config() -> io::Result<String> {
+    std::fs::read_to_string(env::var("CWALLET_CONFIG").unwrap_or_else(|_| "agent.toml".into()))
+}
+
 async fn run() -> io::Result<()> {
     let url = env::var("DATABASE_URL").map_err(|_| io::Error::other("DATABASE_URL required"))?;
-    let config = std::fs::read_to_string(
-        env::var("CWALLET_CONFIG").unwrap_or_else(|_| "agent.toml".into()),
-    )?;
+    let config = read_config()?;
     let (api, metrics) = cwallet_backend::routers(&url, &config).await?;
     let socket = TcpListener::bind(bind_address()?).await?;
     let private = TcpListener::bind(listener_address(
@@ -72,7 +74,17 @@ async fn main() -> ExitCode {
         eprintln!(r#"{{"level":"critical","event":"panic"}}"#);
         std::process::exit(1)
     }));
-    if env::args().nth(1).as_deref() == Some("--health") {
+    let mode = env::args().nth(1);
+    if mode.as_deref() == Some("--check-provider") {
+        return match read_config().and_then(|c| cwallet_backend::check_provider(&c)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("Invalid provider configuration. Check the selected profile and credential file.");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if mode.as_deref() == Some("--health") {
         let Ok(mut address) = bind_address() else {
             return ExitCode::FAILURE;
         };

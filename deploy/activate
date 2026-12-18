@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+[ "$#" -eq 0 ] || exit 2
+cd /opt/waillet/deploy
+exec /usr/bin/python3 -I /opt/waillet/deploy/release.py receive

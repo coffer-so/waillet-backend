@@ -154,11 +154,6 @@ impl Profile {
                 "https://api.venice.ai/api/v1/chat/completions",
                 "VENICE_API_KEY",
             ),
-            "xai" => (
-                Wire::Compatible,
-                "https://api.x.ai/v1/chat/completions",
-                "XAI_API_KEY",
-            ),
             "gemini" => (
                 Wire::Compatible,
                 "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",

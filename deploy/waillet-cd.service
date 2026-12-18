@@ -1,0 +1,18 @@
+[Unit]
+Description=Waillet GitHub Actions release verifier
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=waillet-cd
+Group=waillet-cd
+WorkingDirectory=/opt/waillet/deploy
+ExecStart=/usr/bin/gunicorn --bind 127.0.0.1:9714 --workers 1 --timeout 160 --limit-request-field_size 18000 --access-logfile /dev/null receiver:application
+Restart=always
+RestartSec=5
+PrivateTmp=true
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

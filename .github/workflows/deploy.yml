@@ -1,0 +1,144 @@
+name: Waillet CI and deploy
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.package.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends postgresql libpq-dev z3 python3-jwt python3-cryptography nginx-light
+          pg_config --bindir >> "$GITHUB_PATH"
+          rustup toolchain install 1.92.0 --profile minimal --component rustfmt,clippy
+      - name: Run wallet tests, lints and proofs
+        env:
+          RUSTUP_TOOLCHAIN: 1.92.0
+          NGINX_BIN: /usr/sbin/nginx
+        run: |
+          ./waillet test
+          /usr/bin/python3 -m unittest discover -s tests -p '*.py'
+      - name: Build Linux release
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 -t waillet-build .
+          container=$(docker create waillet-build)
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir "$RUNNER_TEMP/bin-release"
+          cd "$RUNNER_TEMP/bin-release"
+          for file in cwallet-backend telegram waillet-smoke; do
+            docker cp "$container:/usr/local/bin/$file" "$file"
+            test -f "$file" && test -x "$file" && test ! -L "$file" || exit 1
+          done
+          tar --format=ustar --owner=0 --group=0 --numeric-owner -czf "$RUNNER_TEMP/release.tar.gz" \
+            cwallet-backend telegram waillet-smoke
+          test "$(stat -c %s "$RUNNER_TEMP/release.tar.gz")" -le $((48 * 1024 * 1024))
+          echo "digest=$(sha256sum "$RUNNER_TEMP/release.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Store binaries for this run
+        id: upload
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: waillet-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  deploy:
+    needs: build
+    if: >-
+      github.repository == 'coffer-so/waillet-backend' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    concurrency:
+      group: waillet-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # No source checkout or execution of the downloaded binaries in this job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/delivery
+          digest-mismatch: error
+      - name: Authenticate and deliver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          class RejectRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          client = urllib.request.build_opener(RejectRedirect(), urllib.request.ProxyHandler({}))
+          def request(url, token, body=None):
+              headers = {"Authorization": f"Bearer {token}"}
+              if body is not None:
+                  headers["Content-Type"] = "application/gzip"
+              req = urllib.request.Request(url, data=body, headers=headers)
+              try:
+                  with client.open(req, timeout=160 if body else 20) as res:
+                      if res.status != 200:
+                          raise SystemExit(f"Unexpected status {res.status}")
+                      return json.loads(res.read(65536))
+              except urllib.error.HTTPError as err:
+                  err.close()
+                  raise SystemExit(f"Release request failed ({err.code})") from None
+              except (OSError, ValueError) as err:
+                  raise SystemExit(f"Release request failed ({type(err).__name__})") from None
+
+          archive = Path(os.environ["RUNNER_TEMP"]) / "delivery/release.tar.gz"
+          if archive.is_symlink() or not archive.is_file() or not 0 < archive.stat().st_size <= 48 * 1024 * 1024:
+              raise SystemExit("Invalid release file")
+          data = archive.read_bytes()
+          digest = hashlib.sha256(data).hexdigest()
+          if digest != os.environ["EXPECTED_DIGEST"]:
+              raise SystemExit("Release digest mismatch")
+          ref = request("https://api.github.com/repos/coffer-so/waillet-backend/git/ref/heads/main", os.environ["GH_TOKEN"])
+          if ref["object"]["sha"] != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Superseded release")
+          endpoint = "https://waillet-be.coffer.so/_waillet/deploy"
+          issuer = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          audience = urllib.parse.urlencode({"audience": f"{endpoint}#sha256:{digest}"})
+          url = issuer + ("&" if "?" in issuer else "?") + audience
+          jwt = request(url, os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"])["value"]
+          if not isinstance(jwt, str) or not jwt or any(c.isspace() for c in jwt):
+              raise SystemExit("Invalid deployment identity")
+          result = request(endpoint, jwt, data)
+          if result.get("status") != "deployed" or result.get("sha") != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Deployment was not confirmed for this commit")
+          print("Deployed", os.environ["GITHUB_SHA"])
+          PY
