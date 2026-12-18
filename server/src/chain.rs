@@ -203,12 +203,17 @@ fn build(
     Ok((plan, if transfer.mint.is_none() { n } else { 0 }))
 }
 
+struct Rent {
+    wallet: u64,
+    ata: u64,
+}
+
 fn finish(
     mut plan: TransferPlan,
     accounts: &Accounts,
     principal: u64,
     fee: &Value,
-    rent: u64,
+    rent: Rent,
     latest: &Value,
     height: &Value,
 ) -> Result<TransferPlan> {
@@ -223,15 +228,22 @@ fn finish(
         .as_u64()
         .filter(|n| (1..=100_000).contains(n))
         .ok_or(Failure::Provider)?;
-    if accounts.rent_space == Some(0) && principal < rent {
+    if accounts.rent_space == Some(0) && principal < rent.wallet {
         return Err(Failure::Invalid);
     }
     // A native transfer funds a new recipient directly. Only ATA creation is
     // an extra deposit paid by the sender, independently of the network fee.
-    let deposit = if plan.create_destination { rent } else { 0 };
-    if principal
-        .checked_add(fee + deposit)
-        .is_none_or(|cost| cost > accounts.lamports)
+    let deposit = if plan.create_destination { rent.ata } else { 0 };
+    // Fee collection and instruction execution have distinct rent checks.
+    // A transfer that empties the account still needs a valid post-fee state.
+    let after_fee = accounts.lamports.checked_sub(fee).ok_or(Failure::Invalid)?;
+    let remaining = after_fee
+        .checked_sub(principal)
+        .and_then(|n| n.checked_sub(deposit))
+        .ok_or(Failure::Invalid)?;
+    if [after_fee, remaining]
+        .into_iter()
+        .any(|n| n != 0 && n < rent.wallet)
     {
         return Err(Failure::Invalid);
     }
@@ -276,6 +288,34 @@ impl Services {
         Ok(rows)
     }
 
+    // Keep a single bounded HTTP request even if a new ATA needs its own deposit.
+    async fn transfer_rent(&self, space: Option<usize>) -> Result<Rent> {
+        use crate::upstream::{pair_result, parse, read};
+        const METHOD: &str = "getMinimumBalanceForRentExemption";
+        let minimum = |value: &Value| {
+            value
+                .as_u64()
+                .filter(|n| (1..=10_000_000).contains(n))
+                .ok_or(Failure::Provider)
+        };
+        let params = |bytes: usize| json!([bytes,{"commitment":"confirmed"}]);
+        let Some(size) = space.filter(|s| *s != 0) else {
+            let wallet = minimum(&self.rpc(METHOD, params(0)).await?)?;
+            return Ok(Rent { wallet, ata: 0 });
+        };
+        let request = json!([
+            {"jsonrpc":"2.0","id":1,"method":METHOD,"params":params(0)},
+            {"jsonrpc":"2.0","id":2,"method":METHOD,"params":params(size)}
+        ]);
+        let data = parse(&read(self.http.post(&self.rpc_url).json(&request), 4096).await?)?;
+        let wallet = minimum(pair_result(&data, 1)?)?;
+        let ata = minimum(pair_result(&data, 2)?)?;
+        if ata <= wallet {
+            return Err(Failure::Provider);
+        }
+        Ok(Rent { wallet, ata })
+    }
+
     pub async fn transfer(&self, owner: &Pubkey, request: &Transfer) -> Result<TransferPlan> {
         let keys = accounts::keys(owner, request)?;
         self.mainnet().await?;
@@ -294,24 +334,10 @@ impl Services {
             .filter(|b| *b != Hash::default())
             .ok_or(Failure::Provider)?;
         let (plan, principal) = build(owner, request, &accounts, block)?;
-        let rent = async {
-            match accounts.rent_space {
-                None => Ok(0),
-                Some(space) => self
-                    .rpc(
-                        "getMinimumBalanceForRentExemption",
-                        json!([space, confirmed]),
-                    )
-                    .await?
-                    .as_u64()
-                    .filter(|n| (1..=10_000_000).contains(n))
-                    .ok_or(Failure::Provider),
-            }
-        };
         let (fee, height, rent) = tokio::try_join!(
             self.rpc("getFeeForMessage", json!([plan.message, confirmed])),
             self.rpc("getBlockHeight", json!([confirmed])),
-            rent
+            self.transfer_rent(accounts.rent_space)
         )?;
         finish(plan, &accounts, principal, &fee, rent, &latest, &height)
     }

@@ -149,6 +149,19 @@ impl Services {
     }
 }
 
+pub(super) fn pair_result(batch: &Value, id: u64) -> Result<&Value> {
+    // Each batch has exactly two distinct expected IDs. Responses may be reordered.
+    let row = batch
+        .as_array()
+        .filter(|v| v.len() == 2)
+        .and_then(|v| v.iter().find(|r| r["id"] == id))
+        .ok_or(Failure::Provider)?;
+    if row["jsonrpc"] != "2.0" || row.get("error").is_some() || row["result"].is_null() {
+        return Err(Failure::Provider);
+    }
+    Ok(&row["result"])
+}
+
 pub(super) fn parse(text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(|_| Failure::Provider)
 }

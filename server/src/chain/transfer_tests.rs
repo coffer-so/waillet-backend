@@ -70,30 +70,39 @@ async fn mock_transfer(program: Pubkey, create: bool, rent: u64) -> Result<Trans
     let router = Router::new().route(
         "/",
         post(move |Json(v): Json<Value>| {
-            let result = match v["method"].as_str().unwrap() {
-                "getGenesisHash" => json!(MAINNET),
-                "getMultipleAccounts" => {
-                    assert_eq!(v["params"][0], json!(keys));
-                    assert_eq!(v["params"][1]["encoding"], "jsonParsed");
-                    accounts.clone()
+            let response = if v.is_array() {
+                assert!(create && !native);
+                for (i, bytes) in [0, space].into_iter().enumerate() {
+                    assert_eq!(v[i]["method"], "getMinimumBalanceForRentExemption");
+                    assert_eq!(v[i]["params"][0], bytes);
                 }
-                "getLatestBlockhash" => {
-                    json!({"value":{"blockhash":key(7).to_string(),"lastValidBlockHeight":250}})
-                }
-                "getBlockHeight" => json!(100),
-                "getFeeForMessage" => {
-                    let message = decode(v["params"][0].as_str().unwrap());
-                    assert_eq!(message.account_keys[0], key(1));
-                    json!({"value":5000})
-                }
-                "getMinimumBalanceForRentExemption" => {
-                    assert!(create);
-                    assert_eq!(v["params"][0], space);
-                    json!(rent)
-                }
-                _ => panic!("unexpected RPC"),
+                json!([{"jsonrpc":"2.0","id":2,"result":rent},{"jsonrpc":"2.0","id":1,"result":890880}])
+            } else {
+                let result = match v["method"].as_str().unwrap() {
+                    "getGenesisHash" => json!(MAINNET),
+                    "getMultipleAccounts" => {
+                        assert_eq!(v["params"][0], json!(keys));
+                        assert_eq!(v["params"][1]["encoding"], "jsonParsed");
+                        accounts.clone()
+                    }
+                    "getLatestBlockhash" => {
+                        json!({"value":{"blockhash":key(7).to_string(),"lastValidBlockHeight":250}})
+                    }
+                    "getBlockHeight" => json!(100),
+                    "getFeeForMessage" => {
+                        let message = decode(v["params"][0].as_str().unwrap());
+                        assert_eq!(message.account_keys[0], key(1));
+                        json!({"value":5000})
+                    }
+                    "getMinimumBalanceForRentExemption" => {
+                        assert_eq!(v["params"][0], 0);
+                        json!(890880)
+                    }
+                    _ => panic!("unexpected RPC"),
+                };
+                json!({"jsonrpc":"2.0","id":v["id"],"result":result})
             };
-            async move { Json(json!({"jsonrpc":"2.0","id":v["id"],"result":result})) }
+            async move { Json(response) }
         }),
     );
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -192,7 +201,7 @@ async fn solana_native_message_and_rent_bounds() {
         assert_eq!(&ix.data[..4], 2u32.to_le_bytes());
         assert_eq!(&ix.data[4..], 1_250_000_000u64.to_le_bytes());
     }
-    for rent in [0, 10_000_001] {
+    for rent in [0, 890_880, 10_000_001] {
         assert!(matches!(
             mock_transfer(TOKEN_2022, true, rent).await,
             Err(Failure::Provider)
@@ -308,7 +317,10 @@ fn solana_rejects_stale_blocks_unreasonable_fees_and_underfunding() {
             a,
             principal,
             &json!({"value":fee}),
-            rent,
+            Rent {
+                wallet: 890_880,
+                ata: rent,
+            },
             &json!({"value":{"lastValidBlockHeight":250}}),
             &json!(height),
         )
@@ -329,6 +341,13 @@ fn solana_rejects_stale_blocks_unreasonable_fees_and_underfunding() {
     assert!(check(&token, &accounts, json!(5000), 2_039_280, 150).is_err());
     accounts.lamports += 1;
     assert!(check(&token, &accounts, json!(5000), 2_039_280, 150).is_ok());
+    for remaining in [1, 890_879, 890_880] {
+        accounts.lamports = 2_044_280 + remaining;
+        assert_eq!(
+            check(&token, &accounts, json!(5000), 2_039_280, 150).is_ok(),
+            remaining == 890_880
+        );
+    }
     accounts.destination_balance = u64::MAX;
     assert!(check(&token, &accounts, json!(5000), 2_039_280, 150).is_err());
     accounts.destination_balance = 0;
@@ -339,6 +358,18 @@ fn solana_rejects_stale_blocks_unreasonable_fees_and_underfunding() {
         Accounts::parse(&owner, &native, &snapshot(Pubkey::default(), true)).unwrap();
     accounts.lamports = 1_250_004_999;
     assert!(check(&native, &accounts, json!(5000), 890880, 150).is_err());
+    for remaining in [0, 1, 890_879, 890_880] {
+        accounts.lamports = 1_250_005_000 + remaining;
+        assert_eq!(
+            check(&native, &accounts, json!(5000), 890880, 150).is_ok(),
+            matches!(remaining, 0 | 890_880)
+        );
+    }
+    let mut existing =
+        Accounts::parse(&owner, &native, &snapshot(Pubkey::default(), false)).unwrap();
+    existing.lamports = 890_881;
+    native.amount = "0.000885881".into();
+    assert!(check(&native, &existing, json!(5000), 0, 150).is_err());
     native.amount = "0.000890879".into();
     assert!(check(&native, &accounts, json!(5000), 890880, 150).is_err());
     native.amount = "0.000890880".into();

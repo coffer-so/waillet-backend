@@ -75,6 +75,7 @@ fn solana_result(v: &Value) -> Value {
         }
         "getProgramAccounts" => json!([]),
         "getBlockHeight" => json!(100),
+        "getMinimumBalanceForRentExemption" if p[0] == 0 => json!(890880),
         "getMinimumBalanceForRentExemption" => json!(2039280),
         "getMultipleAccounts" if p[0].as_array().unwrap().len() == 2 => {
             json!({"value":[system_account(),system_account()]})

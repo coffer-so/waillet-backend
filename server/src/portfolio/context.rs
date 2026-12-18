@@ -3,24 +3,11 @@ use super::PRIMARY;
 use crate::{
     agent::{overview, USDC},
     chain::{combine, Asset, MAINNET, SPL, TOKEN_2022},
-    upstream::{parse, read},
+    upstream::{pair_result as response, parse, read},
     Failure, Result, Services,
 };
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
-
-fn response(batch: &Value, id: u64) -> Result<&Value> {
-    // Each batch has exactly two distinct expected IDs. Responses may be reordered.
-    let row = batch
-        .as_array()
-        .filter(|v| v.len() == 2)
-        .and_then(|v| v.iter().find(|r| r["id"] == id))
-        .ok_or(Failure::Provider)?;
-    if row["jsonrpc"] != "2.0" || row.get("error").is_some() || row["result"].is_null() {
-        return Err(Failure::Provider);
-    }
-    Ok(&row["result"])
-}
 
 fn positions(owner: &str, data: &Value) -> Result<Value> {
     if data["wallet"] != owner
