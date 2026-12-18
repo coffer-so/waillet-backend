@@ -1,0 +1,20 @@
+(assert (or
+  ; Transitions can bypass batching. Error-only summaries must wait a full minute.
+  (and transition (not emit))
+  (and (not transition) emit (or (= errors 0) (and previousSummary (< age 60))))
+  (and (> errors 0) (or (not previousSummary) (>= age 60)) (not emit))
+  (and (not emit) (distinct pending errors))
+  (and emit (> errors 0) (or (distinct pending 0) (not hasSummary) (distinct nextAge 0)))
+  ; Serial delivery spaces attempts, including drops and permanent failures.
+  (< delay 4)
+  (and transient (< delay retryAfter))
+  (and transient (< attempt 6) (< delay rawDelay))
+  (and transient (>= attempt 6) (< delay 300))
+  (and transient (> delay 300) (> delay retryAfter))
+  (and transient (> delay rawDelay) (> delay retryAfter))
+  (and (not transient) retry)
+  (and transient incident (not retry))
+  (and transient (not incident) (< attempt 2) (not retry))
+  (and (not incident) retry (> nextAttempt 2))
+  (and retry (< attempt 4294967295) (<= nextAttempt attempt))
+  (and retry (< nextAttempt attempt))))

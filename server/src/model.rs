@@ -33,7 +33,20 @@ pub struct Profile {
 
 impl Profile {
     pub fn load(text: &str) -> io::Result<Self> {
-        Self::configured(text, |name| std::env::var(name).ok())
+        let mut profile = Self::configured(text, |name| std::env::var(name).ok())?;
+        if profile.wire == Wire::Ollama {
+            if let Ok(url) = std::env::var("WAILLET_OLLAMA_URL") {
+                if !matches!(
+                    url.as_str(),
+                    "http://host.docker.internal:11434/api/chat"
+                        | "http://127.0.0.1:11434/api/chat"
+                ) {
+                    return Err(io::Error::other("Invalid local Ollama endpoint"));
+                }
+                profile.url = url;
+            }
+        }
+        Ok(profile)
     }
 
     pub(super) fn configured(text: &str, secret: fn(&str) -> Option<String>) -> io::Result<Self> {
@@ -136,7 +149,31 @@ impl Services {
                 body["max_tokens"] = json!(500);
             }
         }
-        let v = parse(&read(req.json(&body), 65536).await?)?;
+        // Each live service gets a durable meter during database initialization.
+        // Reserve the local context window, or conservatively allow one token
+        // per serialized byte plus remote template overhead and output.
+        let reservation = if let Some(meter) = &self.meter {
+            let maximum = if p.wire == Wire::Ollama {
+                8192 + 360
+            } else {
+                body.to_string().len() as u64 + 2048
+            };
+            Some(
+                meter
+                    .reserve(maximum)
+                    .await
+                    .inspect_err(|_| self.monitor.fault("budget"))?,
+            )
+        } else {
+            None
+        };
+        let result = read(req.json(&body), 65536)
+            .await
+            .and_then(|raw| parse(&raw));
+        if let Some(reservation) = reservation {
+            reservation.finish(p.wire, result.as_ref().ok()).await?;
+        }
+        let v = result.inspect_err(|_| self.monitor.fault("model"))?;
         let answer = match p.wire {
             Wire::Ollama if v["done"] == true => &v["message"]["content"],
             Wire::Messages if v["content"][0]["type"] == "text" => &v["content"][0]["text"],

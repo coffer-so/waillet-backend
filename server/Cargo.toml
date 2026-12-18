@@ -3,6 +3,7 @@ name = "cwallet-backend"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "cwallet-backend"
 
 [dependencies]
 axum = "0.8"
@@ -18,7 +19,7 @@ solana-message = { version = "2.4", features = ["bincode"] }
 solana-pubkey = { version = "2.4", features = ["curve25519"] }
 solana-system-interface = { version = "1", features = ["bincode"] }
 spl-associated-token-account-client = "2"
-tokio = { version = "1", features = ["macros","net","rt-multi-thread","sync","time"] }
+tokio = { version = "1", features = ["macros","net","rt-multi-thread","sync","time","signal"] }
 uuid = { version = "1", features = ["v4","serde"] }
 
 ed25519-dalek = "2.2"

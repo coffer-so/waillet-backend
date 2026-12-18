@@ -1,15 +1,110 @@
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
-    let url = std::env::var("DATABASE_URL")
-        .map_err(|_| std::io::Error::other("Set DATABASE_URL for CWallet PostgreSQL"))?;
+use std::{env, io, net::SocketAddr, process::ExitCode, time::Duration};
+use tokio::net::TcpListener;
+
+async fn ready(url: &str) -> bool {
+    let Ok(http) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return false;
+    };
+    http.get(url)
+        .send()
+        .await
+        .is_ok_and(|r| r.status() == reqwest::StatusCode::NO_CONTENT)
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _=term.recv()=>(),
+            _=tokio::signal::ctrl_c()=>(),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+    println!(r#"{{"level":"info","event":"shutdown"}}"#);
+}
+
+fn bind_address() -> io::Result<SocketAddr> {
+    env::var("WAILLET_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8787".into())
+        .parse()
+        .map_err(|_| io::Error::other("Invalid WAILLET_BIND"))
+}
+
+async fn run() -> io::Result<()> {
+    let url = env::var("DATABASE_URL").map_err(|_| io::Error::other("DATABASE_URL required"))?;
     let config = std::fs::read_to_string(
-        std::env::var("CWALLET_CONFIG").unwrap_or_else(|_| "agent.toml".into()),
+        env::var("CWALLET_CONFIG").unwrap_or_else(|_| "agent.toml".into()),
     )?;
-    let app = cwallet_backend::app(&url, &config).await?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8787").await?;
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    let (api, metrics) = cwallet_backend::routers(&url, &config).await?;
+    let socket = TcpListener::bind(bind_address()?).await?;
+    let private = TcpListener::bind(
+        env::var("WAILLET_METRICS_BIND").unwrap_or_else(|_| "127.0.0.1:9090".into()),
     )
-    .await
+    .await?;
+    println!(r#"{{"level":"info","event":"startup"}}"#);
+    let serve = axum::serve(
+        socket,
+        api.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown());
+    tokio::select! {
+        result=serve=>result,
+        result=axum::serve(private,metrics)=>result,
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    // Do not put panic payloads, database URLs, or provider responses into Docker logs.
+    std::panic::set_hook(Box::new(|_| {
+        eprintln!(r#"{{"level":"critical","event":"panic"}}"#);
+        std::process::exit(1)
+    }));
+    if env::args().nth(1).as_deref() == Some("--health") {
+        let Ok(mut address) = bind_address() else {
+            return ExitCode::FAILURE;
+        };
+        if address.ip().is_unspecified() {
+            if address.is_ipv4() {
+                address.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+            } else {
+                address.set_ip(std::net::Ipv6Addr::LOCALHOST.into());
+            }
+        }
+        return if ready(&format!("http://{address}/ready")).await {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    if run().await.is_err() {
+        eprintln!(r#"{{"level":"critical","event":"service_failed"}}"#);
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn healthcheck_requires_no_content() {
+        use axum::{http::StatusCode, routing::get, Router};
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", socket.local_addr().unwrap());
+        let router = Router::new().route("/ok", get(|| async { StatusCode::NO_CONTENT }));
+        let runner = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        assert!(ready(&format!("{base}/ok")).await);
+        assert!(!ready(&format!("{base}/missing")).await);
+        assert!(!ready("malformed").await);
+        runner.abort();
+    }
 }

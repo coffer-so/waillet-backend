@@ -10,5 +10,13 @@
   "exact-signing": {
     "domain": "proofs/transfer.smt2",
     "violation": "proofs/transfer-violation.smt2"
+  },
+  "telemetry-privacy": {
+    "domain": "proofs/telemetry.smt2",
+    "violation": "proofs/telemetry-violation.smt2"
+  },
+  "alert-rate": {
+    "domain": "proofs/alerts.smt2",
+    "violation": "proofs/alerts-violation.smt2"
   }
 }

@@ -184,9 +184,16 @@ impl Services {
             self.dex_positions(owner)
         );
         [
-            a.unwrap_or_else(|_| "Coffer unavailable".into()),
-            b.unwrap_or_else(|_| "Kamino primary market unavailable".into()),
-            c.unwrap_or_else(|_| "Other indexed positions unavailable".into()),
+            a.inspect_err(|_| self.monitor.fault("mcp"))
+                .unwrap_or_else(|_| "Coffer unavailable".into()),
+            b.inspect_err(|_| self.monitor.fault("kamino"))
+                .unwrap_or_else(|_| "Kamino primary market unavailable".into()),
+            c.inspect_err(|_| {
+                if self.vybe_key.is_some() {
+                    self.monitor.fault("vybe")
+                }
+            })
+            .unwrap_or_else(|_| "Other indexed positions unavailable".into()),
         ]
         .join("\n\n")
     }

@@ -2,9 +2,11 @@ mod agent;
 mod auth;
 mod chain;
 mod model;
+pub mod monitor;
 mod portfolio;
 mod session;
 mod upstream;
+mod usage;
 
 use auth::{Identity, Proof, Store};
 use axum::{
@@ -166,6 +168,7 @@ async fn chat(
 fn routes(s: App) -> Router {
     Router::new()
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/ready", get(monitor::ready))
         .route("/v1/challenge", post(challenge))
         .route("/v1/login", post(login))
         .route("/v1/wallet", get(wallet))
@@ -181,10 +184,24 @@ fn routes(s: App) -> Router {
                 response
             },
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            s.services.monitor.clone(),
+            monitor::observe,
+        ))
         .with_state(s)
 }
 
-async fn connect(database_url: &str, services: Services) -> Result<App> {
+fn token_limit(value: Option<&str>) -> Result<u64> {
+    value
+        .unwrap_or("1000000")
+        .parse::<u64>()
+        .ok()
+        .filter(|v| (1..=i64::MAX as u64).contains(v))
+        .ok_or(Failure::Invalid)
+}
+
+async fn connect(database_url: &str, mut services: Services) -> Result<App> {
+    let limit = token_limit(std::env::var("WAILLET_DAILY_TOKEN_LIMIT").ok().as_deref())?;
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(6)
         .acquire_timeout(Duration::from_secs(4))
@@ -196,6 +213,7 @@ async fn connect(database_url: &str, services: Services) -> Result<App> {
     // A restart signs users out. The next local unlock resumes the durable conversation.
     let mut key = vec![0; 32];
     getrandom::fill(&mut key).map_err(|_| Failure::Unavailable)?;
+    services.meter = Some(usage::Meter::new(pool.clone(), limit));
     let state = Arc::new(Api {
         services,
         memory: Memory::new(),
@@ -209,7 +227,7 @@ fn spawn_sweep(weak: std::sync::Weak<Api>, interval: Duration) -> tokio::task::J
     tokio::spawn(async move {
         while let Some(s) = weak.upgrade() {
             if s.store.prune().await.is_err() {
-                eprintln!("Session expiry sweep failed");
+                s.services.monitor.fault("sweep");
             }
             drop(s);
             tokio::time::sleep(interval).await;
@@ -218,11 +236,15 @@ fn spawn_sweep(weak: std::sync::Weak<Api>, interval: Duration) -> tokio::task::J
 }
 
 pub async fn app(database_url: &str, config: &str) -> std::io::Result<Router> {
+    Ok(routers(database_url, config).await?.0)
+}
+
+pub async fn routers(database_url: &str, config: &str) -> std::io::Result<(Router, Router)> {
     let services = Services::production(model::Profile::load(config)?);
     let s = connect(database_url, services)
         .await
         .map_err(|_| std::io::Error::other("CWallet database initialization failed"))?;
-    Ok(routes(s))
+    Ok((routes(s.clone()), monitor::routes(s)))
 }
 
 #[cfg(test)]

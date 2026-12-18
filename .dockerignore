@@ -1,0 +1,8 @@
+**
+!server/Cargo.toml
+!server/Cargo.lock
+!server/schema.sql
+!server/src/**/*.rs
+!server/knowledge/coffer.jsonl
+!server/knowledge/guide.txt
+!server/knowledge/COFFER-LICENSE

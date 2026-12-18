@@ -115,7 +115,9 @@ async fn inference(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
     assert!(!body["messages"].as_array().unwrap().is_empty());
     assert!(body.get("tools").is_none());
     match body["model"].as_str().unwrap() {
-        "local" => Json(json!({"done":true,"message":{"content":a}})),
+        "local" => {
+            Json(json!({"done":true,"message":{"content":a},"prompt_eval_count":17,"eval_count":9}))
+        }
         "messages" => {
             assert!(h.contains_key("x-api-key"));
             assert!(body["system"].is_string());
@@ -135,6 +137,7 @@ async fn inference(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
 
 async fn services() -> Services {
     let router=Router::new().route("/rpc",post(rpc)).route("/mcp",post(mcp)).route("/model",post(inference))
+      .route("/api/chat",post(inference)).route("/api/tags",get(||async{Json(json!({"models":[{"name":"local:latest"}]}))}))
       .route("/order",get(||async{Json(json!({"inputMint":SOL,"outputMint":USDC,"inAmount":"100000000","outAmount":"5400000","otherAmountThreshold":"5300000"}))}))
       .route("/kamino-market/{market}/users/{wallet}/obligations",get(|axum::extract::Path((market,wallet)):axum::extract::Path<(String,String)>|async move{
           if wallet==public(4).to_string(){return Json(json!([{}]))}
@@ -697,4 +700,180 @@ async fn unexpected_accounts_data_and_timeouts() {
     assert!(app("not-a-postgres-url", include_str!("../agent.toml"))
         .await
         .is_err());
+}
+
+#[test]
+fn daily_limit_validation() {
+    assert_eq!(token_limit(None).unwrap(), 1_000_000);
+    assert_eq!(token_limit(Some("12345")).unwrap(), 12345);
+    for v in ["", "-5", "0", "18446744073709551615", "secret"] {
+        assert!(token_limit(Some(v)).is_err());
+    }
+}
+
+#[tokio::test]
+async fn operational_snapshot_is_private_and_read_only() {
+    let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+    let mut services = services().await;
+    services.profile.url = services.profile.url.replace("/model", "/api/chat");
+    let s = connect(&url, services).await.unwrap();
+    let public_api = routes(s.clone());
+    let private = monitor::routes(s.clone());
+    let view = || async {
+        let (code, v) = call(&private, "GET", "/snapshot", Value::Null, "").await;
+        assert_eq!(code, 200);
+        serde_json::from_value::<monitor::Snapshot>(v).unwrap()
+    };
+    let before = view().await;
+    assert!(before.db_ok && before.model_ok == Some(true));
+    assert_eq!(before.pool_max, 6);
+    assert_eq!(before.requests, 0);
+    for path in ["/health", "/ready"] {
+        assert_eq!(call(&public_api, "GET", path, Value::Null, "").await.0, 204);
+    }
+    assert_eq!(view().await.requests, 0);
+    assert_eq!(
+        call(&public_api, "GET", "/snapshot", Value::Null, "")
+            .await
+            .0,
+        404
+    );
+    for (path, code) in [("/snapshot", 405), ("/v1/chat", 404), ("/v1/reset", 404)] {
+        let request = Request::post(path).body(Body::empty()).unwrap();
+        assert_eq!(
+            private.clone().oneshot(request).await.unwrap().status(),
+            code
+        );
+    }
+    let marker = "DO_NOT_LOG_THIS";
+    let mut ids = Vec::new();
+    for path in [
+        "/DO_NOT_LOG_THIS?auth=DO_NOT_LOG_THIS",
+        "/v1/chat?q=DO_NOT_LOG_THIS",
+    ] {
+        let req = Request::post(path)
+            .header("Authorization", marker)
+            .header("x-request-id", marker)
+            .extension(ConnectInfo(
+                "127.0.0.1:43000".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(marker))
+            .unwrap();
+        let reply = public_api.clone().oneshot(req).await.unwrap();
+        assert!(reply.status().is_client_error());
+        ids.push(
+            reply.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+        );
+    }
+    assert_ne!(ids[0], ids[1]);
+    let inspected = view().await;
+    assert_eq!(inspected.logs.last().unwrap().kind, "chat");
+    assert_eq!(inspected.logs[1].kind, "unknown");
+    assert_eq!(inspected.requests, 3);
+    assert_eq!(inspected.inflight, 0);
+    let mut session = Value::Null;
+    let mut token = String::new();
+    for i in [51, 51, 52] {
+        let p = proof(&public_api, i, Uuid::new_v4()).await;
+        let (status, response) = call(&public_api, "POST", "/v1/login", p, "").await;
+        assert_eq!(status, 200);
+        token = response["token"].as_str().unwrap().to_string();
+        session = response["session"].clone();
+    }
+    let (code, _) = call(
+        &public_api,
+        "POST",
+        "/v1/chat",
+        json!({"session":session,"message":marker}),
+        &token,
+    )
+    .await;
+    assert_eq!(code, 200);
+    let after = view().await;
+    assert_eq!(after.users, before.users + 2);
+    assert_eq!(after.chats, before.chats + 3);
+    assert_eq!(after.usage.input, before.usage.input + 17);
+    assert_eq!(after.usage.output, before.usage.output + 9);
+    assert_eq!(after.usage.reserved, before.usage.reserved);
+    let serialized = serde_json::to_string(&after).unwrap();
+    for secret in [
+        marker,
+        &token,
+        &session.to_string(),
+        &public(52).to_string(),
+        "Answer in English.",
+    ] {
+        assert!(!serialized.contains(secret));
+    }
+    let (_, reset) = call(&public_api, "POST", "/v1/reset", json!({}), &token).await;
+    assert_ne!(reset["session"], session);
+    assert_eq!(view().await.chats, after.chats);
+    s.store.pool.close().await;
+    assert_eq!(
+        call(&public_api, "GET", "/ready", Value::Null, "").await.0,
+        503
+    );
+    assert_eq!(
+        call(&public_api, "GET", "/health", Value::Null, "").await.0,
+        204
+    );
+    let down = view().await;
+    assert!(!down.db_ok);
+    assert_eq!(down.failures, 1);
+    assert!(down.errors >= 1 && down.errors_60s >= 1);
+    assert_eq!(down.instance, before.instance);
+}
+
+#[tokio::test]
+async fn missing_model_and_disabled_meter() {
+    let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+    for (wire, model_ok) in [(Wire::Ollama, Some(false)), (Wire::Compatible, None)] {
+        let mut service = services().await;
+        service.profile.wire = wire;
+        let s = connect(&url, service).await.unwrap();
+        let r = monitor::routes(s);
+        let (_, v) = call(&r, "GET", "/snapshot", Value::Null, "").await;
+        assert_eq!(v["model_ok"], json!(model_ok));
+    }
+    let mut service = services().await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    service.meter = Some(usage::Meter::new(pool.clone(), 1));
+    let answer = service
+        .complete(&auth::History::default(), json!({}), "test")
+        .await;
+    assert!(matches!(answer, Err(Failure::Busy)));
+    service.meter = Some(usage::Meter::new(pool, 1_000_000));
+    service.profile.wire = Wire::OpenAi;
+    service.profile.key = Some("test".into());
+    service.profile.model = "openai".into();
+    assert!(service
+        .complete(&auth::History::default(), json!({}), "test")
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn fallback_errors_are_visible_without_call_details() {
+    let mut svc = services().await;
+    svc.mcp_url = format!("{}/missing", svc.mcp_url);
+    svc.vybe_url = format!("{}/missing", svc.vybe_url);
+    let response = svc
+        .respond(&public(30), "What is Coffer?", &Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(response.0, "Answer in English.");
+    assert!(svc
+        .positions(&public(30).to_string())
+        .await
+        .contains("Other indexed positions unavailable"));
+    let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+    let s = connect(&url, svc).await.unwrap();
+    let (_, v) = call(&monitor::routes(s), "GET", "/snapshot", Value::Null, "").await;
+    assert_eq!(v["errors"], 3);
+    assert_eq!(v["last_error"]["kind"], "vybe");
+    assert!(v["db_started_us"].as_u64().unwrap() > 0);
 }

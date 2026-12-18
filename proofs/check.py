@@ -1,6 +1,7 @@
 """Run from the checkout with Python 3 and a z3 CLI on PATH."""
 import json
 from pathlib import Path
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,51 @@ BINDINGS = {
         "if msg.account_keys.len()!=if transfer.mint.is_some(){5}else{3}",
         "message: STANDARD.encode(msg.serialize())",
     ],
+    "server/src/monitor.rs": [
+        "pub struct Event {pub at:u64, pub kind:String, pub status:u16, pub ms:u64,}",
+        "fn record(&self,kind:&'static str,status:u16,ms:u64,id:Option<Uuid>)",
+        "let e=Event{at:now(),kind:kind.into(),status,ms,};",
+        'serde_json::json!({"event":event,"request_id":request_id,"level":if event.status>=500',
+        'println!("{}",log_line(&e,id));',
+        'let kind=match req.extensions().get::<MatchedPath>().map(MatchedPath::as_str){'
+        'Some("/v1/challenge")=>"challenge",Some("/v1/login")=>"login",'
+        'Some("/v1/reset")=>"reset",Some("/v1/chat")=>"chat",Some("/v1/wallet")=>"wallet",'
+        'Some("/health"|"/ready")=>"database",_=>"unknown",};let id=Uuid::new_v4();',
+        "m.record(kind,response.status().as_u16(),start.elapsed().as_millis()as u64,Some(id),);",
+        "SELECT count(DISTINCT address),count(*),"
+        "(extract(epoch from pg_postmaster_start_time())*1000000)::bigint FROM chats WHERE expires_at>now()",
+    ],
+    "server/src/bin/telegram.rs": [
+        "||chat<=0||chat.unsigned_abs()>=1<<52{return None;}",
+        ".no_proxy().redirect(Policy::none())",
+        'if msg["chat"]["type"]!="private"||msg["chat"]["id"].as_i64()!=Some(chat)'
+        '||msg["from"]["id"].as_i64()!=Some(chat)||msg["from"]["is_bot"]!=false{return None;}',
+        "Some((cmd,target))if target.eq_ignore_ascii_case(name)=>cmd,Some(_)=>return None,",
+        'matches!(cmd,"/start"|"/help"|"/stats"|"/status"|"/tokens"|"/usage"|"/chats"'
+        '|"/users"|"/load"|"/health"|"/logs").then_some(cmd)',
+        "if let Some(cmd)=command(update,self.chat,name)",
+        "if out.replies.len()<10{let reply=render(cmd,out.latest.as_ref());out.replies.push_back(reply);}",
+        'self.call("sendMessage",json!({"chat_id":self.chat,"text":text,'
+        '"link_preview_options":{"is_disabled":true}}))',
+        'let kind=match e.kind.as_str(){k@("challenge"|"login"|"wallet"|"chat"|"reset"|"sweep"'
+        '|"panic"|"model"|"rpc"|"mcp"|"jupiter"|"kamino"|"vybe"|"budget"|"database"'
+        '|"startup"|"cancelled")=>k,_=>"unknown",};',
+        'format!("{} · {kind} · status {} · {} ms",e.at,e.status,e.ms)',
+        "s.logs.iter().rev().take(12).map(event_line)",
+        "self.last_error=s.last_error.as_ref().map(event_line);",
+        "let cooling=self.last_alert.is_some_and(|t|now.duration_since(t)<Duration::from_secs(60));",
+        "if self.changes.is_empty()&&(self.errors==0||cooling){return None;}",
+        "if self.errors>0{self.last_alert=Some(now);",
+        "std::mem::take(&mut self.errors)",
+        "self.alert(now).map(|text|(text,true)).or_else(||self.replies.pop_front().map(|text|(text,false)))",
+        'body["parameters"]["retry_after"].as_u64().unwrap_or(30).clamp(1,u32::MAX as u64)',
+        "Err(Failure::Retry(secs))=>{let delay=(5_u64<<attempt.min(6)).min(300);"
+        "(alert||attempt<2,delay.max(secs))}",
+        "Ok(())|Err(Failure::Permanent)=>(false,4),",
+        "let mut attempt=0;loop{let result=bot.send(&text).await;",
+        "let(retry,delay)=delivery_policy(result,alert,attempt);"
+        "sleep(Duration::from_secs(delay)).await;if !retry{break;}attempt=attempt.saturating_add(1);",
+    ],
 }
 
 # A broken guard or field should give a concrete SAT counterexample.
@@ -65,6 +111,34 @@ MUTATIONS = {
         ("(little amount)", "amount"),
         ("(ite srcFirst 2 1)", "(ite srcFirst 1 2)"),
     ],
+    "telemetry-privacy": [
+        ("(= chat owner)", "true"),
+        ("(= sender owner)", "true"),
+        ("(and privateChat", "(and true"),
+        ("human correctTarget", "true correctTarget"),
+        ("correctTarget recognized", "true recognized"),
+        ("recognized))", "true))"),
+        ("(< queued 10)", "(<= queued 10)"),
+        ("recipient () Int owner", "recipient () Int sender"),
+        ('"database" "unknown"', '"database" payload'),
+        ('(ite (known k) k "unknown")', "k"),
+    ],
+    "alert-rate": [
+        ("(< age 60)", "(< age 59)"),
+        ("(< age 60)", "(<= age 60)"),
+        ("(not transition)", "true"),
+        ("(ite summary 0 errors)", "0"),
+        ("(ite summary 0 age)", "age"),
+        ("(or previousSummary summary)", "previousSummary"),
+        ("(> retryAfter backoff)", "false"),
+        ("retryAfter backoff) 4", "retryAfter backoff) 0"),
+        ("300 rawDelay", "299 rawDelay"),
+        ("(or incident", "(or false"),
+        ("(< attempt 2)", "(<= attempt 2)"),
+        ("(and transient", "(and true"),
+        ("(+ attempt 1)", "attempt"),
+        ("4294967295) attempt", "4294967295) 0"),
+    ],
 }
 
 
@@ -77,9 +151,28 @@ def solve(query, expected):
         raise ValueError(f"Expected {expected}, got {run.stdout} {run.stderr}")
 
 
+def check_projection():
+    # Reject extra text-bearing fields even when all original source markers survive.
+    for path, name, types in [
+        ("monitor.rs", "Snapshot", {"Uuid", "u64", "bool", "Option<bool>", "Usage",
+                                    "Option<u64>", "Option<f64>", "Option<Event>", "Vec<Event>"}),
+        ("usage.rs", "Usage", {"u64"}),
+    ]:
+        code = (ROOT / "server/src" / path).read_text()
+        fields = code.split(f"pub struct {name} {{", 1)[1].split("}", 1)[0]
+        fields = re.sub(r"//[^\n]*", "", fields)
+        for field in fields.split(","):
+            if field.strip() and field.partition(":")[2].strip() not in types:
+                raise ValueError(f"Revisit {name} egress field {field.strip()}")
+    bot = (ROOT / "server/src/bin/telegram.rs").read_text().partition("#[cfg(test)]")[0]
+    if bot.count(".kind") != 1 or bot.count('"sendMessage"') != 1:
+        raise ValueError("Revisit Telegram label projection and destinations")
+
+
 def check():
+    check_projection()
     for path, markers in BINDINGS.items():
-        code = "".join((ROOT / path).read_text().split())
+        code = "".join((ROOT / path).read_text().partition("#[cfg(test)]")[0].split())
         for marker in markers:
             if "".join(marker.split()) not in code:
                 raise ValueError(f"Revisit assumption in {path} about {marker}")

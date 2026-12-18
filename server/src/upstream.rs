@@ -5,6 +5,8 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub(super) struct Services {
+    pub monitor: std::sync::Arc<crate::monitor::Monitor>,
+    pub meter: Option<crate::usage::Meter>,
     pub http: Client,
     pub rpc_url: String,
     pub mcp_url: String,
@@ -18,6 +20,8 @@ pub(super) struct Services {
 impl Services {
     pub fn production(profile: crate::model::Profile) -> Self {
         Self {
+            monitor: Default::default(),
+            meter: None,
             http: Client::builder()
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(Duration::from_secs(8))

@@ -15,3 +15,13 @@ CREATE TABLE IF NOT EXISTS chats (
     PRIMARY KEY (address, device)
 );
 CREATE INDEX IF NOT EXISTS chats_expiry ON chats (expires_at);
+
+-- One aggregate per UTC admission day. No wallet IDs or prompts are stored.
+CREATE TABLE IF NOT EXISTS model_usage (
+    day date PRIMARY KEY,
+    input_tokens bigint NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens bigint NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    calls bigint NOT NULL CHECK (calls >= 0),
+    unknown_calls bigint NOT NULL CHECK (unknown_calls BETWEEN 0 AND calls),
+    reserved_tokens bigint NOT NULL CHECK (reserved_tokens >= 0)
+);

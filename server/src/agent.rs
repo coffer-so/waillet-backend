@@ -162,22 +162,25 @@ impl Services {
 
     async fn quotes(&self, q: Quote<'_>) -> String {
         let (a, b) = tokio::join!(self.coffer(&q), self.jupiter(&q));
-        let show = |quote: Result<(u64, u64)>| match quote {
+        let show = |quote: Result<(u64, u64)>, kind| match quote {
             Ok((out, min)) if min <= out => format!(
                 "{} {} (min {})",
                 human(out, q.out_dec),
                 q.output,
                 human(min, q.out_dec)
             ),
-            _ => "unavailable".into(),
+            _ => {
+                self.monitor.fault(kind);
+                "unavailable".into()
+            }
         };
         format!(
             "Mainnet · {} · {} {}\nCoffer — {}\nJupiter — {}",
             "quote only",
             q.amount,
             q.input,
-            show(a),
-            show(b)
+            show(a, "mcp"),
+            show(b, "jupiter")
         )
     }
 
@@ -209,14 +212,25 @@ impl Services {
             if !about_coffer || evm.is_some() {
                 return None;
             }
-            self.tool("coffer_get_overview",json!({})).await.ok().filter(|v|v["network"]=="mainnet")
-              .map(|v|json!({"pools":v["poolCount"],"tvlUSD":v["tvlUsd"],"volume24hUSD":v["volume24hUsd"]}))
+            let result = self.tool("coffer_get_overview", json!({})).await;
+            match result {
+                Ok(v) if v["network"] == "mainnet" => Some(json!({
+                    "pools":v["poolCount"], "tvlUSD":v["tvlUsd"],"volume24hUSD":v["volume24hUsd"]
+                })),
+                _ => {
+                    self.monitor.fault("mcp");
+                    None
+                }
+            }
         };
         let wallet = async {
             if evm.is_some() {
                 return None;
             }
-            self.balances(owner).await.ok()
+            self.balances(owner)
+                .await
+                .inspect_err(|_| self.monitor.fault("rpc"))
+                .ok()
         };
         let (stats, balances) = tokio::join!(stats, wallet);
         let reference = knowledge(text);

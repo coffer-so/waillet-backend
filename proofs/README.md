@@ -21,3 +21,15 @@ Assume correct Ed25519 verification of the signed challenge, unique nonces, no r
 The board label `exact-signing` covers the **unsigned backend transfer payload** at `chain::build`. The amount ranges over all nonzero u64 values already accepted by `chain::units`. SPL decimals range from 0 to 19. An independent byte decoder recovers the submitted amount from both the SystemProgram Transfer and SPL TransferChecked instruction data. The SPL check covers its opcode, decimals, owner, token account ordering and program index across both permutations of each sorted key group. The marker checks require the system transfer constructor to receive the original recipient and amount.
 
 Assume standard Solana system instruction encoding, canonical associated token addresses, distinct keys as checked by the builder and correct SDK message serialization. The model excludes decimal text parsing, the SDK implementation itself, client approval, local signing, RPC responses, DeFi and EVM instructions. Recheck those separately before custody use.
+
+## Telemetry privacy
+
+The model considers one update and an independent alert. Replies require a private human sender and chat matching the same configured ID, a recognized command for this bot and queue capacity. Both message types use the configured destination. With the matched route, timing and status fixed, changing the private request content preserves the recorded event. Any unrecognized event label becomes `unknown` in both recent logs and incident summaries. The checker also inspects snapshot and usage field types, the two event render paths and the destination passed to `sendMessage`.
+
+Assume Telegram authenticates the update fields, the operator provided the correct ID, and parsing, aggregate counters, fixed fault names and serialization work as reviewed. Numeric activity, status, timestamps and approved labels are released by design. The proof covers event projection and recipient selection. It excludes traffic analysis, host diagnostics, network confidentiality and arbitrary future logging sites.
+
+## Alert rate
+
+The model starts at an arbitrary outbox selection or send completion in one running bot. Error-only summaries wait 60 seconds after the last summary, retaining pending counts. A state transition may trigger an earlier summary. Success and permanent failure impose a four-second pause. Transient failures use capped exponential backoff from five to 300 seconds, extended as needed by the normalized retry delay, even on the final attempt. Incidents retry on transient errors. Command replies stop after three attempts.
+
+Assume a single serial sender, monotonic time and completed sleeps. The modeled retry hint is already clamped to the supported positive 32-bit range. Batching uses selection time, so delivery timestamps can be closer together after a retry. The proof excludes bot restarts, scheduler precision, guaranteed delivery and other bot instances or API methods.

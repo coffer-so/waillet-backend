@@ -1,10 +1,54 @@
-# CWallet Backend
+# Waillet Backend
 
-Private Rust service for the CWallet Chrome extension. [Research and decisions](RESEARCH.md) cover custody, Solana mainnet, Avalanche C-Chain, provider selection, protocol sources and planned coverage. The client lives in a separate repository. No wallet credentials belong here.
+Standalone Rust service for the Waillet Chrome extension. It has its own process, database, Docker project and credentials. CWallet wire identifiers remain stable for existing clients. [Research and decisions](RESEARCH.md) cover custody, Solana mainnet, Avalanche C-Chain, provider selection, protocol sources and planned coverage. The client lives in a separate repository. No wallet credentials belong here.
 
-## Run locally
+## Docker Desktop on macOS
 
-Requires stable Rust, a dedicated PostgreSQL database and a configured model provider. Verified locally with PostgreSQL 16. The service listens on 127.0.0.1:8787 and applies [the initial schema](server/schema.sql) on startup. The database role needs permission to create the two tables and their indexes. Use a private Unix socket or a secured database connection. The current build uses a local PostgreSQL connection without a TLS driver.
+Use Compose 2.24 or newer. The default profile uses the Mac's Ollama process over Docker Desktop's host gateway. Install the model in [server/agent.toml](server/agent.toml) with `ollama pull qwen3.5:4b-q4_K_M`. Start `ollama serve` on loopback if needed. Run from the repository root.
+
+```sh
+docker compose up -d --build --wait api
+curl --fail -i http://127.0.0.1:8787/ready
+docker compose ps
+docker compose logs --tail 50 api
+```
+
+Only 127.0.0.1:8787 is published. GET /health checks liveness. GET /ready requires PostgreSQL within two seconds. Both return 204 when healthy. Port 9090 serves an internal snapshot on the dedicated Compose network. Attach only trusted workloads. Native launches bind both listeners to loopback by default.
+
+PostgreSQL 16 runs without networking. Only the API mounts its Unix socket. The active socket access rules require peer authentication for the postgres administrator and allow the application role on its own database. The image's initialization setting for host trust does not enable TCP. Startup adds the schema and daily counters to a persistent volume. Back it up before upgrades. Removing volumes destroys chats and counters.
+
+## Read-only Telegram monitoring
+
+Use a dedicated bot without a webhook and one polling process. Start a private conversation with it. Store the BotFather token in `~/.config/waillet/telegram_token` and the verified positive numeric private chat ID in `~/.config/waillet/telegram_chat_id`. Use mode 0700 on the directory and 0600 on both files. The bot checks sender and chat IDs on every command. A username change cannot grant access.
+
+```sh
+export WAILLET_BOT_UID="$(id -u)"
+docker compose --profile telegram up -d --wait
+docker compose --profile telegram logs --tail 30 telegram
+```
+
+For persistent local activation set `COMPOSE_PROFILES=telegram` and the numeric `WAILLET_BOT_UID` in the ignored root .env file. Recreate the telegram service after rotating files. The bot has no database, Docker socket, model credentials or mutation commands. It reads GET /snapshot every five seconds. Free text, edited messages, unrecognized commands, groups and other senders are ignored.
+
+| Command | Result |
+|---|---|
+| /start, /help | Command list |
+| /stats, /status | Overview, uptime, non-5xx share, error and rate-limit counters |
+| /tokens, /usage | Today's measured input and output, total, calls, unresolved reservations, remaining local budget and lifetime measured tokens |
+| /users | Distinct authenticated Solana addresses with unexpired chats |
+| /chats | Current address-device sessions, including empty chats created at login or reset |
+| /load | Requests, critical events and average latency over 60 seconds, in-flight work, database pool, API RSS and CPU |
+| /health | API uptime, PostgreSQL and local model availability |
+| /logs | Last 12 sanitized events with Unix timestamps, fixed names, status and latency |
+
+API counters and recent events restart with the process. CPU is measured between cgroup samples, with 100% representing one core. Cloud models are checked on use. Local model readiness checks Ollama's installed model list. A critical event can accompany a partial success or an HTTP error, so event counts can exceed failed requests.
+
+The watcher reports API outages and restarts, database outages and restarts, missing local models, exhausted budgets, 5xx responses, sweep errors and failed integrations. It reports recovery on state transitions. Startup allows 15 seconds for the first API connection. Ongoing error bursts are summarized once a minute. Sends are spaced by at least four seconds. Transient failures honor Telegram retry delays. Pending alerts live in memory. An external monitor is needed for loss of the Mac, Docker, the watcher itself or network connectivity. Docker retains three 10 MB log files per service. Wallet data, user input, raw exception messages, headers and request URLs are excluded from application events.
+
+The daily admission budget defaults to 1,000,000 tokens across the service. Change `WAILLET_DAILY_TOKEN_LIMIT` and recreate the API. PostgreSQL reserves capacity atomically before a model call and records reported usage against its original UTC day. Ollama holds 8,552 tokens per call. Remote calls reserve serialized request bytes plus 2,048 tokens. Calls can be refused if the remaining amount cannot cover this estimate. Missing measurements or interrupted calls leave a hold until the next UTC day. Actual measured usage can exceed the estimate. The local balance is independent of provider credits or subscription limits. Deterministic wallet commands do not call the model.
+
+## Native development
+
+Requires stable Rust, a dedicated PostgreSQL database and a configured model provider. Verified locally with PostgreSQL 16. The service listens on 127.0.0.1:8787 and applies [the initial schema](server/schema.sql) on startup. The database role needs permission to create the tables and their indexes. Use a private Unix socket or a secured database connection. The current build uses a local PostgreSQL connection without a TLS driver.
 
 ```sh
 cd server
@@ -17,7 +61,7 @@ With the default profile, have Ollama running locally with `qwen3.5:4b-q4_K_M` i
 
 ## Change the model for everyone
 
-Edit [server/agent.toml](server/agent.toml) or set CWALLET_CONFIG to a different TOML file and restart the process. Set provider and model to a supported pair. Supply credentials only in the backend process environment. Never commit secrets, paste login cookies or include a key in a URL.
+Edit [server/agent.toml](server/agent.toml) or set CWALLET_CONFIG to a different TOML file and restart the process. Set provider and model to a supported pair. Supply credentials only in the backend process environment. Compose accepts an optional owner-only `~/.config/waillet/api.env` file for the API service. Recreate the API after changing it. Never commit secrets, paste login cookies or include a key in a URL.
 
 | provider | Authentication | Request format |
 |---|---|---|
@@ -50,7 +94,7 @@ Device: <device>
 Nonce: <nonce>
 ```
 
-Errors include 400 invalid input, 401 authentication required, 409 replaced chat or stale revision, 413 oversized request, 429 quota, 502 invalid upstream, 503 storage unavailable and 504 timeout. One process allows 2 concurrent chats, 5 per minute and 30 per day for the same address or peer network, and global limits of 20 per minute and 1,000 per day. Reads and authentication share a separate budget. Limits reset on process restart. An edge proxy and shared quotas are required before horizontal scaling. Untrusted forwarding headers are ignored. Avoid request-body and bearer-token logging.
+Errors include 400 invalid input, 401 authentication required, 409 replaced chat or stale revision, 413 oversized request, 429 quota, 502 invalid upstream, 503 storage unavailable and 504 timeout. One process allows 2 concurrent chats, 5 per minute and 30 per day for the same address or peer network, and global limits of 20 per minute and 1,000 per day. Reads and authentication share a separate budget. In-memory request limits reset on process restart. The token budget persists in PostgreSQL. An edge proxy and shared quotas are required before horizontal scaling. Untrusted forwarding headers are ignored. Avoid request-body and bearer-token logging.
 
 ## Actions and limitations
 
@@ -70,4 +114,4 @@ cargo clippy --manifest-path server/Cargo.toml --locked --all-targets -- -D warn
 python3 proofs/check.py
 ```
 
-[Proof scope](proofs/README.md) lists assumptions. The models cover session updates, nonce replay and unsigned transfer fields. They do not establish client security, contract safety or production readiness. Use a fresh unfunded wallet during development. An independent custody audit remains outstanding.
+[Proof scope](proofs/README.md) lists assumptions. The models cover session updates, nonce replay, unsigned transfer fields and selected monitoring invariants. They do not establish client security, contract safety or production readiness. Use a fresh unfunded wallet during development. An independent custody audit remains outstanding.
