@@ -1,6 +1,8 @@
 //! Negotiated presentation protocol. Text can select a read-only view, never a spend.
 mod send;
+mod send_copy;
 use crate::{auth::History, dashboard, Failure, Result, Services};
+use send_copy::Status;
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -140,47 +142,34 @@ impl Services {
         let mut show_choices = false;
         let mut plan = None;
         let mut action = None;
-        let russian = text.chars().any(|c| matches!(c, 'А'..='я' | 'ё' | 'Ё'));
         let answer = if let Some(Some(_)) = send::resume(text, history, evm) {
             // Only a form. No server plan, recipient inference or implicit approval.
             blocks.push(builder("send", "send"));
-            if russian {
-                "Открой черновик последнего перевода и проверь сумму и адрес. Ничего не отправлено."
-                    .into()
-            } else {
-                "Review the amount and recipient in the previous transfer draft. Nothing has been sent.".into()
-            }
+            send_copy::status(text, Status::Reopen).to_owned()
         } else if let Some(cmd) = send::parse(text) {
             let sent = match cmd {
                 Some(command) => command.build(self, owner, evm).await,
                 None => Err(Failure::Invalid),
             };
-            match sent {
-                Ok((answer, request)) => {
+            let state = match sent {
+                Ok(request) => {
                     if evm.is_some() {
                         action = Some("avalanche");
                     }
                     plan = Some(request);
-                    answer
+                    Status::Review
                 }
                 Err(Failure::Invalid) => {
                     blocks.push(builder("send", "send"));
-                    if russian {
-                        "Перевод не подготовлен. Проверь адрес, сеть, сумму, точный mint или контракт токена и остаток на комиссию.".into()
-                    } else {
-                        "No transfer prepared. Check the recipient, network, amount, exact mint or token contract and available funds for fees.".into()
-                    }
+                    Status::Failed
                 }
                 Err(Failure::Provider | Failure::Timeout) => {
                     blocks.push(builder("send", "send"));
-                    if russian {
-                        "Не удалось проверить перевод в сети. Открой форму и проверь данные ещё раз. Ничего не отправлено.".into()
-                    } else {
-                        "Network verification failed. Open the form to review and recheck the transfer. Nothing has been sent.".into()
-                    }
+                    Status::Unverified
                 }
                 Err(e) => return Err(e),
-            }
+            };
+            send_copy::status(text, state).to_owned()
         } else if let Some(summary) = crate::portfolio::defi::answer(text, fresh) {
             dashboard = true;
             summary

@@ -42,11 +42,44 @@ async fn read(future: impl Future<Output = Result<Value>>, partial: bool) -> Val
     }
 }
 
-async fn lending(s: &Services, owner: &Pubkey, index: Option<&Value>) -> Result<Value> {
-    match timeout(Duration::from_millis(2200), klend::load(s, owner, None)).await {
-        Ok(Ok(report)) => Ok(report),
-        _ => klend::load_index(s, owner, None, index.unwrap_or(&json!([]))).await,
+// A busy getProgramAccounts can take several seconds. Start discovery in
+// parallel after the soft deadline, keeping the complete scan alive. Both
+// paths are tied to the same parent task and share its HTTP allowance.
+async fn prefer_complete(
+    full: impl Future<Output = Result<Value>>,
+    discovery: impl Future<Output = Result<Value>>,
+    delay: Duration,
+    deadline: Duration,
+) -> Result<Value> {
+    let scan = timeout(deadline, full);
+    tokio::pin!(scan);
+    if let Ok(result) = timeout(delay, &mut scan).await {
+        return match result {
+            Ok(Ok(report)) => Ok(report),
+            _ => discovery.await,
+        };
     }
+    tokio::pin!(discovery);
+    tokio::select! {
+        result = &mut scan => match result {
+            Ok(Ok(report)) => Ok(report),
+            _ => discovery.await,
+        },
+        fallback = &mut discovery => match scan.await {
+            Ok(Ok(report)) => Ok(report),
+            _ => fallback,
+        }
+    }
+}
+
+async fn lending(s: &Services, owner: &Pubkey, index: Option<&Value>) -> Result<Value> {
+    prefer_complete(
+        Box::pin(klend::load(s, owner, None)),
+        Box::pin(klend::load_discovered(s, owner, index)),
+        Duration::from_secs(2),
+        Duration::from_millis(4800),
+    )
+    .await
 }
 
 pub(super) async fn enrich(
@@ -528,6 +561,49 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert!(rows[0]["valueUsd"].is_null());
         }
+    }
+
+    #[tokio::test]
+    async fn slow_full_scan_can_win_after_discovery_has_started() {
+        let short = Duration::from_millis(2);
+        let limit = Duration::from_secs(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let full = async {
+            rx.await.unwrap();
+            Ok(json!(5))
+        };
+        let fallback = async {
+            tx.send(()).unwrap();
+            Ok(json!(1))
+        };
+        assert_eq!(
+            prefer_complete(full, fallback, short, limit).await.unwrap(),
+            5
+        );
+        let ready = || async { Ok(json!(1)) };
+        assert_eq!(
+            prefer_complete(
+                std::future::pending(),
+                ready(),
+                short,
+                Duration::from_millis(12)
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            prefer_complete(async { Err(Failure::Provider) }, ready(), short, limit)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            prefer_complete(ready(), std::future::pending(), short, limit)
+                .await
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

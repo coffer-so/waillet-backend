@@ -5,6 +5,7 @@
 use crate::{
     chain::{SPL, TOKEN_2022},
     prices::decimal,
+    upstream::{parse, read},
     Failure, Result, Services,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -13,7 +14,7 @@ use serde_json::{json, Value};
 use solana_pubkey::{pubkey, Pubkey};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const PROGRAM: Pubkey = pubkey!("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
@@ -310,32 +311,8 @@ pub(crate) async fn load(s: &Services, owner: &Pubkey, market: Option<&str>) -> 
     resolve(s, book, slot).await
 }
 
-// Providers sometimes disable program scans. The official index discovers addresses
-// only. Re-read all balances from the chain including Waillet's default, unindexed PDA.
-pub(crate) async fn load_index(
-    s: &Services,
-    owner: &Pubkey,
-    market: Option<&str>,
-    index: &Value,
-) -> Result<Value> {
-    let market = key(market.unwrap_or(super::PRIMARY)).map_err(|_| Failure::Invalid)?;
-    let rows = index
-        .as_array()
-        .filter(|r| r.len() < MAX_OBLIGATIONS)
-        .ok_or(Failure::Provider)?;
-    let mut keys = BTreeSet::new();
-    for row in rows {
-        let state = row.get("state").unwrap_or(row);
-        if state["owner"] != owner.to_string()
-            || state["lendingMarket"] != market.to_string()
-            || !keys.insert(key(row["obligationAddress"]
-                .as_str()
-                .ok_or(Failure::Provider)?)?)
-        {
-            return Err(Failure::Provider);
-        }
-    }
-    let (vanilla, _) = Pubkey::find_program_address(
+fn vanilla(owner: &Pubkey, market: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
         &[
             &[0],
             &[0],
@@ -345,9 +322,140 @@ pub(crate) async fn load_index(
             &[0; 32],
         ],
         &PROGRAM,
+    )
+    .0
+}
+
+// SDK utils/ObligationType.ts getObligationPdaWithArgs. Historical seeds may
+// refer to closed obligations. Never trust an index-provided arbitrary address.
+fn leveraged(owner: &Pubkey, row: &Value) -> Option<(Pubkey, Pubkey)> {
+    let tag = u8::try_from(row["tag"].as_u64()?).ok()?;
+    let id = u8::try_from(row["pdaId"].as_u64()?).ok()?;
+    let kind = match tag {
+        1 | 3 => "mint",
+        4 | 6 => "reserve",
+        _ => return None,
+    };
+    if row["seedKind"] != kind
+        || row
+            .get("owner")
+            .is_some_and(|v| v != owner.to_string().as_str())
+    {
+        return None;
+    }
+    let market = key(row["market"].as_str()?).ok()?;
+    let coll = key(row["collSeed"].as_str()?).ok()?;
+    let debt = key(row["debtSeed"].as_str()?).ok()?;
+    let (pda, _) = Pubkey::find_program_address(
+        &[
+            &[tag],
+            &[id],
+            owner.as_ref(),
+            market.as_ref(),
+            coll.as_ref(),
+            debt.as_ref(),
+        ],
+        &PROGRAM,
     );
-    let unindexed = keys.insert(vanilla);
-    let addresses = keys.iter().map(ToString::to_string).collect::<Vec<_>>();
+    (row["obligation"] == pda.to_string()).then_some((pda, market))
+}
+
+async fn discover(s: &Services, path: &str) -> Value {
+    let fetch = async {
+        let req = s
+            .http
+            .get(format!("{}/v2/kamino-market{path}", s.kamino_url));
+        parse(&read(req, 262_144).await?)
+    };
+    tokio::time::timeout(Duration::from_millis(750), fetch)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Value::Null)
+}
+
+pub(crate) async fn load_discovered(
+    s: &Services,
+    owner: &Pubkey,
+    index: Option<&Value>,
+) -> Result<Value> {
+    let path = format!("/users/{owner}/obligation-seeds");
+    let (markets, seeds) = tokio::join!(discover(s, ""), discover(s, &path));
+    load_index(
+        s,
+        owner,
+        Some((&markets, &seeds)),
+        index.unwrap_or(&json!([])),
+    )
+    .await
+}
+
+fn primary_keys(owner: &Pubkey, market: Pubkey, index: &Value) -> Result<BTreeMap<Pubkey, Pubkey>> {
+    let rows = index
+        .as_array()
+        .filter(|r| r.len() < MAX_OBLIGATIONS)
+        .ok_or(Failure::Provider)?;
+    let mut keys = BTreeMap::new();
+    for row in rows {
+        let state = row.get("state").unwrap_or(row);
+        if state["owner"] != owner.to_string()
+            || state["lendingMarket"] != market.to_string()
+            || keys
+                .insert(
+                    key(row["obligationAddress"].as_str().ok_or(Failure::Provider)?)?,
+                    market,
+                )
+                .is_some()
+        {
+            return Err(Failure::Provider);
+        }
+    }
+    Ok(keys)
+}
+
+// Keep independent discovery usable when the primary REST index is malformed.
+// Drop the entire invalid index. All candidates still require RPC verification.
+async fn load_index(
+    s: &Services,
+    owner: &Pubkey,
+    discovery: Option<(&Value, &Value)>,
+    index: &Value,
+) -> Result<Value> {
+    let market = key(super::PRIMARY)?;
+    let mut keys = match primary_keys(owner, market, index) {
+        Ok(keys) => keys,
+        Err(_) if discovery.is_some() => BTreeMap::new(),
+        Err(error) => return Err(error),
+    };
+    keys.insert(vanilla(owner, &market), market);
+    if let Some((markets, seeds)) = discovery {
+        // Keep the batched account read inside Solana's 100-address limit.
+        // Cover ordinary deposits before using remaining capacity on indexed loans.
+        for row in markets.as_array().into_iter().flatten().take(256) {
+            if keys.len() >= 100 {
+                break;
+            }
+            if row
+                .get("programId")
+                .is_some_and(|p| p != PROGRAM.to_string().as_str())
+            {
+                continue;
+            }
+            if let Some(m) = row["lendingMarket"].as_str().and_then(|v| key(v).ok()) {
+                keys.entry(vanilla(owner, &m)).or_insert(m);
+            }
+        }
+        for row in seeds.as_array().into_iter().flatten().take(256) {
+            if keys.len() >= 100 {
+                break;
+            }
+            if let Some((pda, m)) = leveraged(owner, row) {
+                keys.entry(pda).or_insert(m);
+            }
+        }
+    }
+    let primary_only = keys.values().all(|m| *m == market);
+    let addresses = keys.keys().map(ToString::to_string).collect::<Vec<_>>();
     let result = s
         .rpc(
             "getMultipleAccounts",
@@ -359,14 +467,17 @@ pub(crate) async fn load_index(
         return Err(Failure::Provider);
     }
     let mut book = Book::default();
-    for (id, account) in keys.into_iter().zip(accounts) {
-        if account.is_null() && unindexed && id == vanilla {
+    for (expected, account) in keys.into_values().zip(accounts) {
+        if account.is_null() {
             continue;
         }
-        book.add(account, owner, Some(market))?;
+        book.add(account, owner, Some(expected))?;
     }
     let mut response = resolve(s, book, slot).await?;
-    response["scopeMarket"] = json!(market.to_string());
+    if primary_only {
+        response["scopeMarket"] = json!(market.to_string());
+    }
+    response["partial"] = json!(true);
     Ok(response)
 }
 
@@ -374,7 +485,10 @@ pub(crate) async fn load_index(
 mod tests {
     use super::*;
     use crate::model::Profile;
-    use axum::{routing::post, Json, Router};
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
 
     const USER: Pubkey = Pubkey::new_from_array([22; 32]);
     const POOL: Pubkey = Pubkey::new_from_array([11; 32]);
@@ -587,14 +701,157 @@ mod tests {
             .await
             .is_err());
         assert!(load_index(&s, &POOL, None, &json!([row])).await.is_err());
+        let foreign = json!([{"owner":POOL.to_string(), "obligationAddress": POOL.to_string()}]);
+        let fallback = load_index(&s, &USER, Some((&json!([]), &json!([]))), &foreign)
+            .await
+            .unwrap();
+        assert_eq!(fallback, market);
         let empty = fixture("empty").await;
         assert_eq!(
             load_index(&empty, &USER, None, &json!([])).await.unwrap()["count"],
             0
         );
-        assert!(load_index(&empty, &USER, None, &json!([row]))
+        let closed = load_index(&empty, &USER, None, &json!([row]))
             .await
-            .is_err());
+            .unwrap();
+        assert_eq!(closed["count"], 0);
+        assert_eq!(closed["partial"], true);
         assert!(load(&s, &USER, Some("invalid")).await.is_err());
+    }
+
+    #[test]
+    fn official_seed_is_bound_to_owner_market_and_type() {
+        let owner = key("AcNSmd5CxwLs21TYUmhWt7CW2v159TdYRkvQxb1iBYRj").unwrap();
+        let mut row = json!({"obligation":"32UDMgfoDAFoJxMBVfqie1xL7S9VoV4iwsLLtz6CmSMX",
+            "market":MARKET.to_string(),"tag":1,"pdaId":0,
+            "collSeed":"bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1",
+            "debtSeed":WSOL,"seedKind":"mint"});
+        assert_eq!(leveraged(&owner, &row).unwrap().1, MARKET);
+        assert!(leveraged(&USER, &row).is_none());
+        row["tag"] = json!(4);
+        assert!(leveraged(&owner, &row).is_none());
+        row["seedKind"] = json!("reserve");
+        assert!(leveraged(&owner, &row).is_none());
+    }
+
+    #[tokio::test]
+    async fn discovery_includes_nonprimary_and_leverage_and_checks_market() {
+        let market = Pubkey::new_from_array([44; 32]);
+        let secondary = vanilla(&USER, &market).to_string();
+        let (lev, _) = Pubkey::find_program_address(
+            &[
+                &[4],
+                &[7],
+                USER.as_ref(),
+                market.as_ref(),
+                POOL.as_ref(),
+                MARKET.as_ref(),
+            ],
+            &PROGRAM,
+        );
+        let seed = json!({"tag":4,"pdaId":7,"seedKind":"reserve","market":market.to_string(),
+            "collSeed":POOL.to_string(),"debtSeed":MARKET.to_string(),"obligation":lev.to_string()});
+        let markets =
+            json!([{"lendingMarket":market.to_string()},{"lendingMarket":market.to_string()}]);
+        let seeds = json!([seed,seed,{"obligation":POOL.to_string()}]);
+        let rpc = move |Json(req): Json<Value>| {
+            let secondary = secondary.clone();
+            async move {
+                let addresses = req["params"][0].as_array().unwrap();
+                let values = if req["params"][1]["minContextSlot"].is_null() {
+                    assert_eq!(addresses.len(), 3);
+                    assert!(addresses.contains(&json!(VANILLA)));
+                    assert!(addresses.contains(&json!(secondary)));
+                    assert!(addresses.contains(&json!(lev.to_string())));
+                    let mut raw = obligation();
+                    raw[32..64].copy_from_slice(market.as_ref());
+                    addresses
+                        .iter()
+                        .map(|id| {
+                            if id == &secondary {
+                                account(&raw)
+                            } else {
+                                Value::Null
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    assert_eq!(addresses, &[json!(POOL.to_string())]);
+                    let mut raw = reserve();
+                    raw[32..64].copy_from_slice(market.as_ref());
+                    vec![account(&raw)]
+                };
+                Json(
+                    json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":99},"value":values}}),
+                )
+            }
+        };
+        let routes = Router::new()
+            .route("/rpc", post(rpc))
+            .route(
+                "/v2/kamino-market",
+                get(move || async move { Json(markets) }),
+            )
+            .route(
+                &format!("/v2/kamino-market/users/{USER}/obligation-seeds"),
+                get(move || async move { Json(seeds) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut s = services();
+        s.kamino_url = format!("http://{}", listener.local_addr().unwrap());
+        s.rpc_url = format!("{}/rpc", s.kamino_url);
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let result = load_discovered(&s, &USER, None).await.unwrap();
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["partial"], true);
+        assert_eq!(result["rows"][0]["market"], market.to_string());
+        assert!(result["scopeMarket"].is_null());
+        assert_eq!(result["rows"][0]["amount"], "3");
+    }
+
+    #[tokio::test]
+    #[ignore = "reads the official Kamino OpenAPI example on Solana mainnet"]
+    async fn compare_live_obligations_and_discovery() {
+        // Public example from /v2/kamino-market/users/{userPubkey}/obligation-seeds.
+        // No wallet keys or model credentials. Holdings change, so compare
+        // market, asset and leg identities instead of pinning dollar amounts.
+        let owner = pubkey!("AcNSmd5CxwLs21TYUmhWt7CW2v159TdYRkvQxb1iBYRj");
+        let s = Services::production(
+            Profile::configured("provider='ollama'\nmodel='test'", |_| None).unwrap(),
+        );
+        let full = load(&s, &owner, None).await.unwrap();
+        let fallback = load_discovered(&s, &owner, None).await.unwrap();
+        let identities = |v: &Value| {
+            let mut rows = v["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| format!("{} {} {}", r["market"], r["mint"], r["kind"]))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        assert!(full["count"].as_u64().unwrap() > 0);
+        assert_eq!(identities(&full), identities(&fallback));
+        assert_eq!(fallback["partial"], true);
+    }
+
+    #[tokio::test]
+    async fn stalled_discovery_keeps_primary_and_limits_http_wait() {
+        let mut s = fixture("").await;
+        let routes = Router::new().fallback(|| async { std::future::pending::<String>().await });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        s.kamino_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            load_discovered(&s, &USER, Some(&json!([]))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result["scopeMarket"], MARKET.to_string());
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["partial"], true);
     }
 }

@@ -439,7 +439,7 @@ Authenticated Solana chat and wallet open refresh the active wallet. The server 
 
 | Adapter | Scope and evidence |
 | --- | --- |
-| Kamino Lend | Owner-filtered KLend obligations across markets, up to 64 obligations and 96 legs. Reserve data converts collateral shares and borrow indices to underlying amounts using the KLend SDK layouts and integer math. When the scan is unavailable, the primary-market API and vanilla obligation PDA provide a scoped fallback. Stale or incomplete USD data stays unknown. |
+| Kamino Lend | Owner-filtered KLend obligations across markets, up to 64 obligations and 96 legs. Reserve data converts collateral shares and borrow indices to underlying amounts using the KLend SDK layouts and integer math. After two seconds, discovery starts in parallel while the full scan may finish through 4.8 seconds. The fallback reads the Kamino market list and indexed Multiply and Leverage seeds, derives addresses locally and verifies up to 100 obligation accounts on chain. It always includes the primary vanilla obligation. Closed accounts are ignored and fallback results remain partial. Stale or incomplete USD data stays unknown. |
 | Kamino Earn and Farms | Wallet vault shares and staked shares are separate. Farm amounts are share units. Do not treat them as wallet tokens or add them to borrow capacity. |
 | Coffer | The MCP wallet reply must match the wallet and mainnet. The direct LP reader checks the mint and pool relationship and uses verified MCP data for valuation. Unavailable prices stay unknown. |
 | Orca Whirlpools | Positions and position bundles on the supported deployments. The SDK estimates gross underlying token amounts. |
@@ -545,7 +545,7 @@ For [Aave V3](https://github.com/aave-dao/aave-v3-origin/blob/main/src/contracts
 
 ## Unsigned Solana transfer plans
 
-For UI v1 the sender can write `0.01 сол отправь сюда ADDRESS`, `send 0.01 sol here ADDRESS` or `envía 0,01 SOL a ADDRESS`. Replace `ADDRESS` with the full recipient. The server parses one explicit directive, amount, supported asset and recipient. An incomplete or unverifiable instruction cannot create an authorized transaction. A `builder` opens an editable wallet form. A short follow-up such as `делай` immediately after a complete Solana request can reopen that form. It can never create a new plan or approve a transfer.
+For UI v1 the sender can write `0.01 сол отправь сюда ADDRESS`, `send 0.01 sol here ADDRESS` or `envía 0,01 SOL a ADDRESS`. Replace `ADDRESS` with the full recipient. The server parses one explicit directive, amount, supported asset and recipient. Direct Send commands and status messages cover English, Russian, Ukrainian, Spanish, Portuguese, French, German, Italian, Dutch, Polish, Turkish and Indonesian. Other phrasing may require a manual form or clarification. An incomplete or unverifiable instruction cannot create an authorized transaction. A `builder` opens an editable wallet form. A short follow-up such as `делай` immediately after a complete Solana request can reopen that form. It can never create a new plan or approve a transfer.
 
 For [UI v1 native and token transfers on both chains](docs/WALLET_UI.md#transaction-verification), see the additional fields, allowed extensions and verification rules in the wallet guide. The following section describes the legacy Solana plan.
 

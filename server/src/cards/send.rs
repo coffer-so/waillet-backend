@@ -15,7 +15,6 @@ pub(super) struct Command<'a> {
     amount: String,
     asset: &'a str,
     beneficiary: &'a str,
-    russian: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -311,10 +310,10 @@ pub(super) fn parse(text: &str) -> Option<Option<Command<'_>>> {
         return Some(None);
     }
     let lower: Vec<String> = tokens.iter().map(|w| w.to_lowercase()).collect();
-    Some(grammar(text, &tokens, &lower))
+    Some(grammar(&tokens, &lower))
 }
 
-fn grammar<'a>(text: &str, tokens: &[&'a str], lower: &[String]) -> Option<Command<'a>> {
+fn grammar<'a>(tokens: &[&'a str], lower: &[String]) -> Option<Command<'a>> {
     let mut verbs = 0;
     let mut value: Option<(usize, String)> = None;
     let mut asset: Option<(usize, &'static str)> = None;
@@ -381,7 +380,6 @@ fn grammar<'a>(text: &str, tokens: &[&'a str], lower: &[String]) -> Option<Comma
         amount,
         asset,
         beneficiary,
-        russian: text.chars().any(cyrillic),
     })
 }
 
@@ -455,7 +453,7 @@ impl Command<'_> {
         s: &Services,
         owner: &Pubkey,
         evm: Option<&str>,
-    ) -> Result<(String, Value)> {
+    ) -> Result<Value> {
         let plan = if let Some(from) = evm {
             s.avalanche_send(from, self.beneficiary, &self.amount, self.asset)
                 .await?
@@ -474,12 +472,7 @@ impl Command<'_> {
             };
             json!(s.transfer(owner, &request).await?)
         };
-        let answer = if self.russian {
-            "Перевод подготовлен. Проверь сеть, адрес получателя, токен, сумму и комиссию. Ничего не отправлено."
-        } else {
-            "Transfer prepared. Review the network, recipient, asset, amount and fee. Nothing has been sent."
-        };
-        Ok((answer.to_owned(), plan))
+        Ok(plan)
     }
 }
 
@@ -502,7 +495,7 @@ mod tests {
             c.amount,
             c.asset.to_owned(),
             c.beneficiary.to_owned(),
-            c.russian,
+            text.chars().any(cyrillic),
         )
     }
 
