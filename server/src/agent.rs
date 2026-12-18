@@ -314,6 +314,7 @@ impl Services {
     async fn explain(&self, text: &str, history: &History, fresh: &Value) -> Result<String> {
         let mut context = fresh.clone();
         crate::portfolio::defi::for_model(&mut context, text);
+        crate::avalanche::actions::for_model(&mut context);
         context["question"] = json!(text);
         context["documentation"] = crate::reference::retrieve(text, false);
         let metrics = crate::observations::pools(self, text, false).await;

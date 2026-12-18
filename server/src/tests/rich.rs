@@ -1,6 +1,205 @@
 use super::*;
 const BENEFICIARY: &str = "0x2222222222222222222222222222222222222222";
 
+// The wallet has an aToken balance even though getUserAccountData reports
+// neither collateral nor debt. Return the batches in reverse order, like an
+// RPC provider that finishes the cheaper requests first.
+async fn avalanche_receipts(Json(request): Json<Value>) -> Json<Value> {
+    rpc_reply(&request, |q| {
+        let id = q["id"].as_u64().unwrap();
+        let to = q["params"][0]["to"].as_str().unwrap_or_default();
+        let result = match id {
+            4 | 10 if to.eq_ignore_ascii_case("0x625E7708f30cA75bfd92586e17077590C60eb4cD") => {
+                assert_eq!(
+                    q["params"][0]["data"],
+                    format!("0x70a08231{:0>64}", &EVM[2..])
+                );
+                assert_eq!(q["params"][1], "0x2a");
+                format!("0x{:064x}", 14999)
+            }
+            4 if to.eq_ignore_ascii_case("0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E") => {
+                format!("0x{:064x}", 45203)
+            }
+            5 if q["params"][0]["data"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("0x70a08231")) =>
+            {
+                format!("0x{:064x}", 0)
+            }
+            6 => format!("0x{}{}", "0".repeat(64 * 5), "f".repeat(64)),
+            7 | 11..=13 => format!("0x{:064x}", 0),
+            _ => return avax_result(q),
+        };
+        json!({"jsonrpc":"2.0","id":id,"result":result})
+    })
+}
+
+async fn avalanche_wallet() -> Router {
+    let mut svc = services().await;
+    svc.avax_url = resilience::fixture(Router::new().route("/", post(avalanche_receipts))).await;
+    let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
+    routes(connect(&url, svc).await.unwrap())
+}
+
+async fn avalanche_login(r: &Router, seed: u8) -> Value {
+    let (status, login) = call(
+        r,
+        "POST",
+        "/v1/login",
+        proof(r, seed, Uuid::new_v4()).await,
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    login
+}
+
+fn avalanche_request(login: &Value, message: &str) -> Value {
+    json!({"session":login["session"],"message":message,"chain":"avalanche","evm_address":EVM,"uiVersion":1,"avalancheActions":1})
+}
+
+fn assert_aave_receipt(reply: &Value) {
+    let positions = &reply["ui"]["blocks"][2];
+    assert_eq!(positions["type"], "positions", "{reply}");
+    let sources = &positions["sources"];
+    assert_eq!(sources["aave"]["collateralUsd8"], "0");
+    assert_eq!(sources["aave"]["debtUsd8"], "0");
+    assert!(sources["aave"]["healthFactor"].is_null());
+    assert_eq!(
+        sources["aaveReserves"]["USDC"],
+        json!({"supplied":"14999","borrowed":"0","decimals":6})
+    );
+    assert_eq!(
+        sources["aaveReserves"]["WAVAX"],
+        json!({"supplied":"0","borrowed":"0","decimals":18})
+    );
+}
+
+#[tokio::test]
+async fn avalanche_chat_and_wallet_open_distinguish_supply_from_collateral() {
+    let r = avalanche_wallet().await;
+    let login = avalanche_login(&r, 237).await;
+    let token = login["token"].as_str().unwrap();
+    let mut request = avalanche_request(&login, "whats my aave position?");
+    let (status, reply) = call(&r, "POST", "/v1/chat", request.clone(), token).await;
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply["answer"].as_str().unwrap().contains("0.014999"),
+        "{reply}"
+    );
+    assert!(reply["plan"].is_null() && reply["action"].is_null());
+    assert_aave_receipt(&reply);
+    request.as_object_mut().unwrap().remove("message");
+    request["event"] = json!("wallet_open");
+    request["storageVersion"] = json!(1);
+    let (status, opened) = call(&r, "POST", "/v1/chat", request, token).await;
+    assert_eq!(status, 200, "{opened}");
+    assert_eq!(opened["event"], "wallet_open");
+    assert!(opened["plan"].is_null() && opened["action"].is_null());
+    assert_aave_receipt(&opened);
+}
+
+#[tokio::test]
+async fn avalanche_withdraw_and_receipt_redemption_return_user_bound_review_steps() {
+    let r = avalanche_wallet().await;
+    let login = avalanche_login(&r, 238).await;
+    let token = login["token"].as_str().unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for message in [
+        "can you withdrawal all usdc from my aave account ?",
+        "lets swap all aavausdc to usdc",
+    ] {
+        let (status, reply) = call(
+            &r,
+            "POST",
+            "/v1/chat",
+            avalanche_request(&login, message),
+            token,
+        )
+        .await;
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["session"], login["session"]);
+        assert_eq!(reply["action"], "avalanche", "{reply}");
+        assert!(
+            reply["answer"].as_str().unwrap().contains("0.014999"),
+            "{reply}"
+        );
+        let plan = &reply["plan"];
+        assert_eq!(plan["kind"], "avalanche-aave");
+        assert_eq!(plan["operation"], "withdraw");
+        assert_eq!(plan["asset"], "USDC");
+        assert_eq!(plan["withdrawAll"], true);
+        assert_eq!(plan["amount"], "14999");
+        assert_eq!(plan["balance"], "14999");
+        assert_eq!(plan["balanceKind"], "supplied");
+        assert_eq!(plan["preflight"], "balance-and-risk-checked");
+        assert_eq!(plan["from"], EVM);
+        assert_eq!(plan["to"], "0x794a61358D6845594F94dc1DB02A252b5b4814aD");
+        assert_eq!(
+            plan["data"],
+            format!(
+                "0x69328dec{:0>64}{}{:0>64}",
+                "b97ef9ef8734c71904d8002f8b6bc66dd9c48a6e",
+                "f".repeat(64),
+                &EVM[2..]
+            )
+        );
+        assert!(plan["approval"].is_null() && plan["approvalReset"].is_null());
+        let ui = &reply["ui"];
+        assert!(ids.insert(Uuid::parse_str(ui["id"].as_str().unwrap()).unwrap()));
+        assert_eq!(ui["account"], EVM);
+        let card = ui["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == "transaction")
+            .unwrap();
+        assert_eq!(card["kind"], "avalanche-aave");
+        assert_eq!(card["control"], "review");
+        assert_eq!(card["steps"], json!(["plan"]));
+        assert_eq!(
+            card["expiresAt"].as_u64().unwrap(),
+            ui["issuedAt"].as_u64().unwrap() + 45
+        );
+    }
+}
+
+#[tokio::test]
+async fn avalanche_actions_require_a_negotiated_version_and_the_avalanche_account() {
+    let r = avalanche_wallet().await;
+    let login = avalanche_login(&r, 239).await;
+    let token = login["token"].as_str().unwrap();
+    let mut req = avalanche_request(&login, "Balance");
+    for open in [false, true] {
+        let mut sample = req.clone();
+        if open {
+            sample.as_object_mut().unwrap().remove("message");
+            sample["event"] = json!("wallet_open");
+            sample["storageVersion"] = json!(1);
+        }
+        let mut solana = sample.clone();
+        solana["chain"] = json!("solana");
+        solana.as_object_mut().unwrap().remove("evm_address");
+        let mut wrong_version = sample.clone();
+        wrong_version["avalancheActions"] = json!(2);
+        let mut wrong_ui = sample.clone();
+        wrong_ui["uiVersion"] = json!(2);
+        for invalid in [solana, wrong_version, wrong_ui] {
+            assert_eq!(call(&r, "POST", "/v1/chat", invalid, token).await.0, 400);
+        }
+    }
+    let mut no_ui = req.clone();
+    no_ui.as_object_mut().unwrap().remove("uiVersion");
+    assert_eq!(call(&r, "POST", "/v1/chat", no_ui, token).await.0, 400);
+    req.as_object_mut().unwrap().remove("avalancheActions");
+    let (status, legacy) = call(&r, "POST", "/v1/chat", req, token).await;
+    assert_eq!(status, 200, "{legacy}");
+    let sources = &legacy["ui"]["blocks"][2]["sources"];
+    assert!(sources["aave"].is_object(), "{legacy}");
+    assert!(sources.get("aaveReserves").is_none());
+    assert!(sources["aave"]["healthFactor"].is_null());
+}
+
 async fn turn(s: &Services, text: &str, evm: Option<&str>) -> cards::Turn {
     let owner = public(1);
     upstream::bounded(async {
@@ -13,8 +212,15 @@ async fn turn(s: &Services, text: &str, evm: Option<&str>) -> cards::Turn {
             .remove("details")
             .unwrap_or(Value::Null);
         fresh["cards"] = json!(true);
-        s.present(&owner, text, &auth::History::new(), evm, &fresh, &details)
-            .await
+        s.present(
+            &owner,
+            text,
+            &auth::History::new(),
+            evm,
+            &mut fresh,
+            &details,
+        )
+        .await
     })
     .await
     .unwrap()
@@ -627,4 +833,53 @@ async fn paid_capacity_follows_signed_owner_until_expiry_and_never_uses_client_f
         .await
         .unwrap();
     assert!(!state.store.load_turn(&alice, sid).await.unwrap().1);
+}
+
+#[tokio::test]
+async fn conversational_aave_planner_rechecks_owner_but_never_turns_a_model_reply_into_consent() {
+    let mut svc = services().await;
+    svc.avax_url = resilience::fixture(Router::new().route("/", post(avalanche_receipts))).await;
+    for (reply, expected) in [
+        ("WITHDRAW", true),
+        ("BORROW", false),
+        ("SWAP", false),
+        ("POSITION", false),
+        ("I can explain this.", false),
+    ] {
+        svc.profile.url=resilience::fixture(Router::new().route("/",post(move |Json(body):Json<Value>|async move{
+            let end=body["messages"].as_array().unwrap().last().unwrap();
+            let ctx:Value=serde_json::from_str(end["content"].as_str().unwrap()).unwrap();
+            assert_eq!(ctx["candidates"],json!([["WITHDRAW","Aave withdraw all USDC"]]));
+            assert_eq!(ctx["myAaveTokenUnits"]["USDC"]["supplied"],"0.014999");
+            assert!(ctx.get("address").is_none());
+            Json(json!({"done":true,"message":{"content":reply},"prompt_eval_count":17,"eval_count":1}))
+        }))).await;
+        let owner = public(1);
+        let message = "I'd like my entire USDC deposit back from Aave please";
+        let mut fresh = json!({"network":"avalanche","address":EVM,"avalancheActions":1,"avalanche":{"aaveReserves":{"USDC":{"supplied":"14999","borrowed":"0"},"WAVAX":{"supplied":"0","borrowed":"0"}}}});
+        let turn = upstream::bounded(svc.present(
+            &owner,
+            message,
+            &auth::History::new(),
+            Some(EVM),
+            &mut fresh,
+            &Value::Null,
+        ))
+        .await
+        .unwrap();
+        assert!(turn.plan.is_none() && turn.action.is_none());
+        let ui = turn.ui.unwrap();
+        let blocks = ui["blocks"].as_array().unwrap();
+        assert!(!blocks.iter().any(|b| b["type"] == "transaction"));
+        assert_eq!(blocks.iter().any(|b| b["type"] == "suggestions"), expected);
+        if expected {
+            assert!(turn.answer.contains("0.014999"));
+            assert_eq!(
+                fresh["suggestions"],
+                json!([{"command":"Aave withdraw all USDC","demo":false}])
+            );
+        } else {
+            assert_eq!(fresh["suggestions"], json!([]));
+        }
+    }
 }

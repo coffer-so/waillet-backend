@@ -16,7 +16,17 @@ fn raw(v: &Value) -> Option<u128> {
 fn portion(total: u128, divisor: u128, digits: usize) -> Option<String> {
     let step = 10u128.pow((digits - 4) as u32);
     let value = total / divisor / step * step;
-    (value > 0).then(|| decimal(value, digits))
+    (value > 0).then(|| {
+        let mut text = decimal(value, digits);
+        // Keep generated values unambiguous in locales with digit grouping.
+        if text
+            .split_once('.')
+            .is_some_and(|(whole, frac)| whole != "0" && frac.len() == 3)
+        {
+            text.push('0');
+        }
+        text
+    })
 }
 
 fn choice(command: String, demo: bool) -> Value {
@@ -83,7 +93,11 @@ fn avalanche(data: &mut Value) -> Vec<Value> {
     let wrapped = raw(&a["wavax"]);
     let clear = a["uniswapNfts"] == "0"
         && a["aave"]["debtUsd8"] == "0"
-        && a["aave"]["collateralUsd8"] == "0";
+        && a["aave"]["collateralUsd8"] == "0"
+        && ["USDC", "WAVAX"].iter().all(|asset| {
+            let reserve = &a["aaveReserves"][*asset];
+            reserve["supplied"] == "0" && reserve["borrowed"] == "0"
+        });
     data["balances"] = json!({"AVAX":decimal(avax,18),"USDC":usdc.map(|n|decimal(n,6)),
         "WAVAX":wrapped.map(|n|decimal(n,18)),"gasBufferAVAX":decimal(AVAX_BUFFER,18)});
     if clear && avax == 0 && usdc == Some(0) && wrapped == Some(0) {
@@ -185,7 +199,7 @@ mod tests {
                     "Swap 0.1 AVAX to native USDC with 1% slippage".into(),
                     false
                 ),
-                choice("Aave supply 3.125 USDC".into(), false),
+                choice("Aave supply 3.1250 USDC".into(), false),
                 choice(
                     "Swap 0.05 WAVAX to native USDC with 1% slippage".into(),
                     false
@@ -218,6 +232,10 @@ mod tests {
         a["avalanche"]["aave"] = json!({"debtUsd8":"1","collateralUsd8":"0"});
         assert!(avalanche(&mut a).is_empty());
         a["avalanche"]["aave"]["debtUsd8"] = json!("0");
+        assert!(avalanche(&mut a).is_empty());
+        a["avalanche"]["aaveReserves"] = json!({"USDC":{"supplied":"14999","borrowed":"0"},"WAVAX":{"supplied":"0","borrowed":"0"}});
+        assert!(avalanche(&mut a).is_empty());
+        a["avalanche"]["aaveReserves"]["USDC"]["supplied"] = json!("0");
         let demos = avalanche(&mut a);
         assert_eq!(demos.len(), 2);
         assert!(demos.iter().all(|v| v["demo"] == true));

@@ -64,10 +64,11 @@ pub(super) async fn blocks(s: &Services, fresh: &Value, details: &Value) -> [Val
     let (wallet, sources) = if fresh["network"] == "avalanche" {
         let a = &fresh["avalanche"];
         let (tokens, status) = evm_assets(s, account, a).await;
-        (
-            portfolio(s, tokens, true, status).await,
-            json!({"aave":a["aave"],"uniswapNfts":a["uniswapNfts"]}),
-        )
+        let mut sources = json!({"aave":a["aave"],"uniswapNfts":a["uniswapNfts"]});
+        if fresh["avalancheActions"] == 1 && a["aaveReserves"].is_object() {
+            sources["aaveReserves"] = a["aaveReserves"].clone();
+        }
+        (portfolio(s, tokens, true, status).await, sources)
     } else {
         let tokens = sol_assets(details);
         let status = if tokens.is_empty() {

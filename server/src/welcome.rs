@@ -16,6 +16,8 @@ pub(crate) struct Open {
     session: Uuid,
     #[serde(rename = "uiVersion")]
     ui_version: u8,
+    #[serde(rename = "avalancheActions")]
+    avalanche_actions: Option<u8>,
     #[serde(rename = "storageVersion")]
     storage_version: u8,
     chain: Option<String>,
@@ -33,6 +35,9 @@ pub(super) async fn open(s: &App, ip: IpAddr, c: auth::Claims, q: Open) -> Reply
         _ => return Err(Failure::Invalid),
     };
     let evm = active_account(q.chain.as_deref(), q.evm_address.as_deref(), true)?;
+    if q.avalanche_actions.is_some_and(|v| v != 1 || evm.is_none()) {
+        return Err(Failure::Invalid);
+    }
     let _slot = s.memory.reserve(ip, None)?;
     s.store.check_session(&c, q.session).await?;
     s.memory.admit_open(&c.sub, evm.is_some())?;
@@ -42,6 +47,9 @@ pub(super) async fn open(s: &App, ip: IpAddr, c: auth::Claims, q: Open) -> Reply
         .snapshot_for_turn(&owner, evm, true, crate::portfolio::defi::Scan::Portfolio)
         .await;
     let details = fresh["details"].take();
+    if q.avalanche_actions.is_some() {
+        fresh["avalancheActions"] = json!(1);
+    }
     let [portfolio, positions] = dashboard::blocks(svc, &fresh, &details).await;
     let tokens = portfolio["tokens"].as_array().expect("portfolio rows");
     let (prices, opportunities) = tokio::join!(

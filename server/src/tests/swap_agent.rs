@@ -17,7 +17,7 @@ async fn turn(s: &Services, text: &str, balances: Option<Value>) -> cards::Turn 
         }
         fresh["cards"] = json!(true);
         let history = auth::History::from([("Old question".into(), "Private answer".into())]);
-        s.present(&owner, text, &history, None, &fresh, &details)
+        s.present(&owner, text, &history, None, &mut fresh, &details)
             .await
     })
     .await

@@ -92,18 +92,31 @@ impl Services {
         asset: &str,
         raw: u128,
     ) -> Result<Value> {
+        self.lending_plan(evm, op, asset, Some(raw), false).await
+    }
+
+    // None is an explicit "withdraw all", never an absent or invalid numeral.
+    // New clients batch discovery to leave a request for language planning.
+    pub(super) async fn lending_plan(
+        &self,
+        evm: &str,
+        op: &str,
+        asset: &str,
+        requested: Option<u128>,
+        batch_head: bool,
+    ) -> Result<Value> {
         let (token, supplied, variable, decimals) = match asset {
             "USDC" => (USDC, A_USDC, V_USDC, 6),
             "WAVAX" => (WAVAX, A_WAVAX, V_WAVAX, 18),
             _ => return Err(Failure::Invalid),
         };
-        if raw == 0 {
+        if requested == Some(0) || (requested.is_none() && op != "withdraw") {
             return Err(Failure::Invalid);
         }
         let owner = address_word(evm)?;
         let underlying = address_word(token)?;
         let pool = address_word(AAVE)?;
-        let amount = format!("{raw:064x}");
+        let amount = requested.map_or_else(|| "f".repeat(64), |raw| format!("{raw:064x}"));
         // IPool.sol uses referral code zero, variable rate mode 2, and the same
         // wallet as sender, beneficiary, debt holder and withdrawal recipient.
         let data = match op {
@@ -114,10 +127,14 @@ impl Services {
             _ => return Err(Failure::Invalid),
         };
 
-        if quantity(&self.avax_read(1, "eth_chainId", json!([])).await?)? != 43114 {
-            return Err(Failure::Provider);
-        }
-        let block = self.avax_read(2, "eth_blockNumber", json!([])).await?;
+        let block = if batch_head {
+            self.avax_head().await?
+        } else {
+            if quantity(&self.avax_read(1, "eth_chainId", json!([])).await?)? != 43114 {
+                return Err(Failure::Provider);
+            }
+            self.avax_read(2, "eth_blockNumber", json!([])).await?
+        };
         let height = u64::try_from(quantity(&block)?).map_err(|_| Failure::Provider)?;
         let call = |id, to: &'static str, data: String| {
             self.avax_read(id, "eth_call", json!([{"to":to,"data":data},block]))
@@ -144,7 +161,8 @@ impl Services {
         )?;
         check_reserve(&config, decimals, op)?;
         let balance = scalar(&balance)?;
-        if balance < raw && op != "supply" {
+        let raw = requested.unwrap_or(balance);
+        if raw == 0 || (balance < raw && op != "supply") {
             return Err(Failure::Invalid);
         }
         let mut plan = json!({
@@ -153,6 +171,9 @@ impl Services {
             "to":AAVE,"value":"0x0","data":data,"block":height,
             "balance":balance.to_string(),"balanceKind":kind,"approval":null,"approvalReset":null
         });
+        if requested.is_none() {
+            plan["withdrawAll"] = json!(true);
+        }
         if op == "repay" {
             let debt = scalar(&account)?;
             if raw > debt {
@@ -233,8 +254,15 @@ mod tests {
         let router = Router::new().route(
             "/",
             post(move |Json(req): Json<Value>| {
-                let id = req["id"].as_u64().unwrap();
-                let body = json!({"jsonrpc":"2.0","id":id,"result":replies[id as usize - 1]});
+                let reply = |item: &Value| {
+                    let id = item["id"].as_u64().unwrap();
+                    json!({"jsonrpc":"2.0","id":id,"result":replies[id as usize - 1]})
+                };
+                let body = if let Some(batch) = req.as_array() {
+                    Value::Array(batch.iter().rev().map(reply).collect())
+                } else {
+                    reply(&req)
+                };
                 records.lock().unwrap().push(req);
                 async move { Json(body) }
             }),
@@ -372,6 +400,93 @@ mod tests {
                 check(6, AAVE, format!("0xbf92857c{owner}"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn withdraw_all_uses_atoken_balance_even_with_zero_collateral() {
+        // The dashboard rounds 14999 units to 0.015 USDC. Use the actual
+        // owner balance for review, and Aave's max sentinel only on the wire.
+        for (symbol, underlying, receipt, decimals) in
+            [("USDC", USDC, A_USDC, 6), ("WAVAX", WAVAX, A_WAVAX, 18)]
+        {
+            let mut data = replies("withdraw");
+            data[2] = word((5 << 56) | (decimals << 48));
+            data[3] = word(14_999);
+            data[5] = format!("0x{}{}", "0".repeat(320), "f".repeat(64));
+            let (s, calls) = fixture(data).await;
+            let plan = bounded(s.lending_plan(OWNER, "withdraw", symbol, None, true))
+                .await
+                .unwrap();
+            assert_eq!(plan["operation"], "withdraw");
+            assert_eq!(plan["withdrawAll"], true);
+            assert_eq!(plan["amount"], "14999");
+            assert_eq!(plan["balance"], "14999");
+            assert_eq!(plan["balanceKind"], "supplied");
+            assert_eq!(plan["token"], underlying);
+            assert_eq!(plan["to"], AAVE);
+            assert_eq!(plan["value"], "0x0");
+            assert!(plan["approval"].is_null() && plan["approvalReset"].is_null());
+            assert!(plan["estimatedHealthFloor"].is_null());
+            assert_eq!(
+                plan["data"],
+                format!(
+                    "0x69328dec{:0>64}{}{:0>64}",
+                    underlying[2..].to_ascii_lowercase(),
+                    "f".repeat(64),
+                    &OWNER[2..]
+                )
+            );
+            let requests = calls.lock().unwrap();
+            assert_eq!(requests.len(), 5);
+            assert_eq!(requests[0][0]["method"], "eth_chainId");
+            assert_eq!(requests[0][1]["method"], "eth_blockNumber");
+            assert!(requests[1..].iter().all(|r| r["params"][1] == "0x2a"));
+            let balance = requests.iter().find(|r| r["id"] == 4).unwrap();
+            assert_eq!(balance["params"][0]["to"], receipt);
+            assert_eq!(
+                balance["params"][0]["data"],
+                format!("0x70a08231{:0>64}", &OWNER[2..])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn withdraw_all_cannot_bypass_balance_or_debt_checks() {
+        let (s, calls) = fixture(replies("withdraw")).await;
+        for op in ["supply", "borrow", "repay"] {
+            assert!(matches!(
+                s.lending_plan(OWNER, op, "USDC", None, true).await,
+                Err(Failure::Invalid)
+            ));
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        for (supplied, requested, debt) in [
+            (0, None, 0),
+            (14_999, Some(15_000), 0),
+            (2 * UNIT, None, 6 * PRICE), // floor 1.0, below 1.2
+        ] {
+            let mut data = replies("withdraw");
+            data[3] = word(supplied);
+            data[5] = account(debt);
+            let (s, _) = fixture(data).await;
+            assert!(matches!(
+                s.lending_plan(OWNER, "withdraw", "USDC", requested, true)
+                    .await,
+                Err(Failure::Invalid)
+            ));
+        }
+        let max = s
+            .lending_plan(OWNER, "withdraw", "USDC", None, true)
+            .await
+            .unwrap();
+        assert_eq!(max["estimatedHealthFloor"], "1.5");
+        let exact = s
+            .lending_plan(OWNER, "withdraw", "USDC", Some(2 * UNIT), true)
+            .await
+            .unwrap();
+        assert!(exact.get("withdrawAll").is_none());
+        assert_eq!(exact["amount"], max["amount"]);
+        assert_ne!(exact["data"], max["data"]);
     }
 
     #[tokio::test]

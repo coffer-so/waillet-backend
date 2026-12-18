@@ -1,5 +1,6 @@
 //! Fixed Avalanche C-Chain reads and unsigned proposals. No broadcast methods.
 mod aave;
+pub(crate) mod actions;
 mod commands;
 pub(crate) use commands::wallet_operation;
 pub(crate) mod send;

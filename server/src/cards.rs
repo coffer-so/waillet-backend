@@ -134,7 +134,7 @@ impl Services {
         text: &str,
         history: &History,
         evm: Option<&str>,
-        fresh: &Value,
+        fresh: &mut Value,
         details: &Value,
     ) -> Result<Turn> {
         let mut blocks = vec![json!({"type":"text","source":"answer"})];
@@ -170,6 +170,16 @@ impl Services {
                 Err(e) => return Err(e),
             };
             send_copy::status(text, state).to_owned()
+        } else if let Some(out) = self.avax_action(text, history, evm, fresh).await? {
+            dashboard = out.dashboard;
+            show_choices = fresh["suggestions"]
+                .as_array()
+                .is_some_and(|x| !x.is_empty());
+            plan = out.plan;
+            if plan.is_some() {
+                action = Some("avalanche");
+            }
+            out.answer
         } else if let Some(summary) = crate::portfolio::defi::answer(text, fresh) {
             dashboard = true;
             summary

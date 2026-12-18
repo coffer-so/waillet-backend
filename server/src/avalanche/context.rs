@@ -74,18 +74,7 @@ impl Services {
                     && s.bytes().any(|b| b != b'0')
             })
             .ok_or(Failure::Invalid)?;
-        // Chain and height share one request so the refresh budget (5) covers detail reads.
-        // Neither carries wallet data; the chain is checked before any wallet query.
-        let head = [
-            json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}),
-            json!({"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}),
-        ];
-        let head = parse(&read(self.http.post(&self.avax_url).json(&head), 1024).await?)?;
-        let text = |id| pair_result(&head, id)?.as_str().ok_or(Failure::Provider);
-        if quantity(text(1)?)? != 43114 {
-            return Err(Failure::Provider);
-        }
-        let block = text(2)?.to_owned();
+        let block = self.avax_head().await?;
         let height = u64::try_from(quantity(&block)?).map_err(|_| Failure::Provider)?;
         let call = |id: u8, to: &str, selector: &str| {
             let data = format!("0x{selector}{owner:0>64}");
@@ -104,8 +93,7 @@ impl Services {
             .as_str()
             .and_then(|n| n.parse::<u128>().ok());
         let details = self.avax_details(owner, &block, held).await;
-        // Extra keys stay in model context only. The wallet-ui v1 positions block forwards
-        // exactly `aave` and `uniswapNfts`, whose shapes are unchanged.
+        // These are user balances, independent of collateral eligibility.
         data["aaveReserves"] = details.reserves.unwrap_or(Value::Null);
         data["uniswapPositions"] = match (held, details.positions) {
             (Some(held), Some(items)) => json!({
@@ -115,6 +103,19 @@ impl Services {
             _ => Value::Null,
         };
         Ok(data)
+    }
+
+    pub(super) async fn avax_head(&self) -> Result<String> {
+        let head = [
+            json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}),
+            json!({"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}),
+        ];
+        let head = parse(&read(self.http.post(&self.avax_url).json(&head), 1024).await?)?;
+        let text = |id| pair_result(&head, id)?.as_str().ok_or(Failure::Provider);
+        if quantity(text(1)?)? != 43114 {
+            return Err(Failure::Provider);
+        }
+        Ok(text(2)?.to_owned())
     }
 }
 

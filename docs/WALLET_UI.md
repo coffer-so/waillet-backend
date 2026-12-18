@@ -4,6 +4,16 @@ The production endpoint is `POST https://waillet-be.coffer.so/v1/chat`. Both cha
 
 [Response schema and wallet-open request](wallet-ui.schema.json) · [Unsigned examples](examples/) · [Login and reset](../SPEC.md#sign-in-with-a-solana-wallet) · [Local approval](../SPEC.md#wallet-approval-boundary)
 
+## Avalanche actions in Waillet 0.1.1
+
+Include `avalancheActions` with integer value 1 for both Avalanche request types. Omit it on Solana. The [transaction contract](../SPEC.md#avalanche-transaction-requests) defines the optional per-user Aave positions, full withdrawal marker and swap fee. Old clients can continue to omit this capability.
+
+```json
+{"session":"7df217dc-d131-4f34-8148-6abc3ae50000","uiVersion":1,"chain":"avalanche","evm_address":"0x1111111111111111111111111111111111111111","avalancheActions":1,"message":"withdraw all USDC from Aave"}
+```
+
+Show supplied and borrowed tokens separately from Aave collateral. Use the actual deposit when displaying a full redemption. Independently validate the operation and full versus exact amount using the current message. For swaps verify the fee tier, output contract, decimals and minimum output locally. Check gas and simulate again before signing. A prefill is editable and can never open signing by itself.
+
 ## First request after unlock
 
 1. Unlock locally. Read the selected public address, active chain and storage schema version. Complete [challenge and login](../SPEC.md#sign-in-with-a-solana-wallet). Hold the JWT in the background context. Never transmit the vault, seed, private key, raw storage, keychain data or signature beyond the dedicated login proof.

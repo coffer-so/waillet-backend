@@ -27,7 +27,7 @@ const LENDING: &str = "Try Aave supply 1 USDC. Supported operations are supply, 
 const WALLET: &str =
     "This operation needs the wallet's local builder. No transaction has been prepared here.";
 
-fn fixed(text: &str, decimals: usize) -> Option<u128> {
+pub(super) fn fixed(text: &str, decimals: usize) -> Option<u128> {
     let (a, b) = text.split_once('.').unwrap_or((text, ""));
     if a.is_empty()
         || text.ends_with('.')

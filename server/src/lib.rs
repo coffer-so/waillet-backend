@@ -117,6 +117,8 @@ struct Question {
     evm_address: Option<String>,
     #[serde(rename = "uiVersion")]
     ui_version: Option<u8>,
+    #[serde(rename = "avalancheActions")]
+    avalanche_actions: Option<u8>,
 }
 
 async fn challenge(
@@ -204,6 +206,11 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question, chrome: bo
     };
     let text = q.message.trim();
     let evm = active_account(q.chain.as_deref(), q.evm_address.as_deref(), rich)?;
+    if q.avalanche_actions
+        .is_some_and(|v| v != 1 || !rich || evm.is_none())
+    {
+        return Err(Failure::Invalid);
+    }
     if text.is_empty() || text.encode_utf16().count() > 1024 {
         return Err(Failure::Invalid);
     }
@@ -240,8 +247,11 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question, chrome: bo
             .remove("details")
             .unwrap_or(Value::Null);
         fresh["cards"] = json!(true);
+        if q.avalanche_actions.is_some() {
+            fresh["avalancheActions"] = json!(1);
+        }
         services
-            .present(&owner, text, &convo.history, evm, &fresh, &details)
+            .present(&owner, text, &convo.history, evm, &mut fresh, &details)
             .await?
     } else {
         let (answer, plan, action) = services
