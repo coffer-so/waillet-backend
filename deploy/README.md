@@ -46,7 +46,23 @@ python3 -c 'import json; d=json.load(open("/var/lib/waillet/current.json"))["env
 docker exec waillet-api-1 waillet-smoke
 ~~~
 
-The active provider key and the two Telegram credentials become separate 0400 mounts in a root-only directory. The API only receives its selected key. The bot only receives its own credentials. Docker administrators are trusted. Never dump a live environment or full container inspection into tickets or logs.
+Use a separate GetBlock HTTPS URL for each network. The host accepts `https://shared.<region>.getblock.io/<access-token>` with an optional trailing slash and a maximum length of 2,047 bytes. Keep all URLs in `/etc/waillet/.env`. Do not copy them into the checkout, a Compose environment, command arguments or logs.
+
+| Host setting | Verification | When omitted |
+| --- | --- | --- |
+| `CWALLET_RPC_URL` | Solana mainnet genesis hash and batch reads | `https://api.mainnet-beta.solana.com` |
+| `CWALLET_AVALANCHE_RPC_URL` | C-Chain ID 43114 and batch reads | `https://api.avax.network/ext/bc/C/rpc` |
+| `CWALLET_ETHEREUM_RPC_URL` | Ethereum chain ID 1, reserved on the host | Unset |
+
+Verify the network and batch support before rotation. Startup checks URL syntax offline. After activation, query a real public address on each active chain. The smoke probe uses the zero EVM address, so it skips RPC. A failed private endpoint does not switch to a public endpoint.
+
+The API receives its active provider key, `solana_rpc` and `avalanche_rpc` as separate read-only 0400 mounts from a root-only directory. `CWALLET_RPC_URL_FILE` and `CWALLET_AVALANCHE_RPC_URL_FILE` contain only paths under `/run/secrets`. The Ethereum URL stays on the host. The bot receives only its own two credentials. Docker administrators are trusted. Never dump a live environment or full container inspection into tickets or logs.
+
+### First upgrade from a release without RPC mounts
+
+Pause deployments during the change. Preserve the old helper, overlay and environment in protected storage. Before replacing `deploy/production.yaml`, locate the previous release’s `env.WAILLET_SECRETS` directory in `/var/lib/waillet/current.json`. In that directory create only missing `solana_rpc` and `avalanche_rpc` files, each containing its previous public default URL from the table and a final newline. Set owner `10001:10001` and mode `0400`. Never overwrite an existing credential. This lets the new overlay restart the old image on a failed activation.
+
+Install the reviewed host files together and deploy the matching API binary. Keep the prior mounts intact until activation succeeds. On a full infrastructure rollback restore the matching helper, overlay and environment together. The previous helper rejects unknown RPC keys.
 
 ## Checks and recovery
 

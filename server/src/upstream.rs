@@ -9,8 +9,13 @@ tokio::task_local! {
     static REMAINING: Cell<u8>;
 }
 
-// join! polls all sources in this task. A single shared counter covers parallel
-// branches, including the model. No turn may spawn a detached tool worker.
+// One deadline covers both phases. Each admitted turn can refresh the active
+// wallet once, then run one bounded command or a single inference request.
+// join! shares the active phase's counter. Never detach workers from this task.
+pub(super) async fn refresh<T>(turn: impl Future<Output = T>) -> T {
+    REMAINING.scope(Cell::new(5), turn).await
+}
+
 pub(super) async fn bounded<T>(turn: impl Future<Output = Result<T>>) -> Result<T> {
     within(MAX_TURN, turn).await
 }
@@ -60,10 +65,9 @@ impl Services {
                 .no_proxy()
                 .build()
                 .expect("HTTP client"),
-            rpc_url: std::env::var("CWALLET_RPC_URL")
-                .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".into()),
+            rpc_url: crate::rpc_config::SOLANA.into(),
             mcp_url: "https://mcp.coffer.so/mcp".into(),
-            avax_url: "https://api.avax.network/ext/bc/C/rpc".into(),
+            avax_url: crate::rpc_config::AVALANCHE.into(),
             jupiter_url: "https://api.jup.ag/swap/v2/order".into(),
             profile,
             kamino_url: "https://api.kamino.finance".into(),

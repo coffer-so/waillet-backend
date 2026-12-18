@@ -25,7 +25,16 @@ fn public(i: u8) -> Pubkey {
 fn account(owner: String, program: &str, amount: &str) -> Value {
     json!({"owner":program,"data":{"parsed":{"info":{"owner":owner,"mint":USDC,"state":"initialized","tokenAmount":{"decimals":6,"amount":amount}}}}})
 }
+fn rpc_reply(request: &Value, reply: fn(&Value) -> Value) -> Json<Value> {
+    Json(match request.as_array() {
+        Some(batch) => Value::Array(batch.iter().rev().map(reply).collect()),
+        None => reply(request),
+    })
+}
 async fn rpc(Json(v): Json<Value>) -> Json<Value> {
+    rpc_reply(&v, solana_result)
+}
+fn solana_result(v: &Value) -> Value {
     let p = &v["params"];
     let result = match v["method"].as_str().unwrap() {
         "getGenesisHash" => json!(HASH),
@@ -49,7 +58,11 @@ async fn rpc(Json(v): Json<Value>) -> Json<Value> {
         "getTokenAccountsByOwner" => {
             let program = p[1]["programId"].as_str().unwrap();
             let a = account(p[0].as_str().unwrap().into(), program, "1000000");
-            json!({"value":[{"account":a},{"account":a}]})
+            let ata = spl_associated_token_account_client::address::get_associated_token_address(
+                &p[0].as_str().unwrap().parse().unwrap(),
+                &USDC.parse().unwrap(),
+            );
+            json!({"value":[{"pubkey":ata.to_string(),"account":a},{"pubkey":public(119).to_string(),"account":a}]})
         }
         "getLatestBlockhash" => {
             json!({"value":{"blockhash":public(3).to_string(),"lastValidBlockHeight":125}})
@@ -75,7 +88,7 @@ async fn rpc(Json(v): Json<Value>) -> Json<Value> {
         "getFeeForMessage" => json!({"value":5000}),
         _ => Value::Null,
     };
-    Json(json!({"result":result,"id":1}))
+    json!({"jsonrpc":"2.0","result":result,"id":v["id"]})
 }
 async fn mcp(Json(v): Json<Value>) -> String {
     let p = &v["params"];
@@ -155,10 +168,14 @@ async fn inference(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
 }
 
 async fn avax_fixture(Json(body): Json<Value>) -> Json<Value> {
+    rpc_reply(&body, avax_result)
+}
+fn avax_result(body: &Value) -> Value {
     let id = body["id"].as_u64().unwrap();
     let result = match id {
         1 => "0xa86a".to_owned(),
         2 => "0x2a".to_owned(),
+        3 if body["method"] == "eth_getBalance" => "0xde0b6b3a7640000".to_owned(),
         3 => format!("0x{:064x}", (5u128 << 56) | (6u128 << 48)),
         4 => format!("0x{:064x}", 2000000),
         5 => format!("0x{:064x}", 100000000),
@@ -176,9 +193,10 @@ async fn avax_fixture(Json(body): Json<Value>) -> Json<Value> {
             .map(|n| format!("{n:064x}"))
             .collect::<String>()
         ),
+        7 => format!("0x{:064x}", 3),
         _ => panic!("unexpected RPC"),
     };
-    Json(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
 async fn services() -> Services {
@@ -206,6 +224,28 @@ async fn services() -> Services {
     s.vybe_url = base;
     s.vybe_key = Some("test-fixture".into());
     s
+}
+
+#[tokio::test]
+async fn mixed_rpc_fixtures_support_singles_and_unordered_batches() {
+    let s = services().await;
+    let owner = public(202);
+    let balances = s.balances(&owner).await.unwrap();
+    let sol = s.sol_context(&owner).await;
+    assert_eq!(sol["assetCount"], balances.len());
+    assert_eq!(sol["assets"][0]["amount"], balances[0].amount);
+    assert_eq!(sol["assets"][1]["symbol"], "USDC");
+    assert_eq!(sol["assets"][1]["amount"], "2000000");
+    assert_eq!(sol["cofferPositions"]["usd"], 5.5);
+    assert_eq!(sol["kamino"]["depositsUsd"], 2.0);
+    let balances = s.snapshot(EVM, true).await.unwrap();
+    assert!(balances.contains("1 AVAX\n2 USDC (native)"));
+    let avax = s.avax_context(EVM).await.unwrap();
+    assert_eq!(avax["block"], 42);
+    assert_eq!(avax["avax"], "1000000000000000000");
+    assert_eq!(avax["usdc"], "2000000");
+    assert_eq!(avax["aave"]["healthFactor"], "2");
+    assert_eq!(avax["uniswapNfts"], "3");
 }
 
 #[test]
@@ -964,8 +1004,17 @@ async fn fallback_errors_are_visible_without_call_details() {
     let mut svc = services().await;
     svc.mcp_url = format!("{}/missing", svc.mcp_url);
     svc.vybe_url = format!("{}/missing", svc.vybe_url);
+    let fresh = svc.fresh(&public(30), None).await;
+    assert!(fresh["coffer"].is_null() && fresh["cofferPositions"].is_null());
+    assert_eq!(fresh["balances"]["SOL"], "1");
     let response = svc
-        .respond(&public(30), "What is Coffer?", &Default::default(), None)
+        .respond_with_context(
+            &public(30),
+            "What is Coffer?",
+            &Default::default(),
+            None,
+            &fresh,
+        )
         .await
         .unwrap();
     assert_eq!(response.0, "Answer in English.");
@@ -976,7 +1025,8 @@ async fn fallback_errors_are_visible_without_call_details() {
     let url = std::env::var("CWALLET_TEST_DATABASE_URL").unwrap();
     let s = connect(&url, svc).await.unwrap();
     let (_, v) = call(&monitor::routes(s), "GET", "/snapshot", Value::Null, "").await;
-    assert_eq!(v["errors"], 3);
+    // Two failed MCP refreshes, then the explicit Coffer and Vybe lookups.
+    assert_eq!(v["errors"], 4);
     assert_eq!(v["last_error"]["kind"], "vybe");
     assert!(v["db_started_us"].as_u64().unwrap() > 0);
 }
@@ -1319,6 +1369,47 @@ mod guardrails {
     }
 
     #[tokio::test]
+    async fn conversational_turns_refresh_only_the_active_chain_and_use_the_current_language() {
+        let (_, api, mut received) = api("local").await;
+        let login = sign_in(&api, 215, Uuid::new_v4()).await;
+        let q = "Что можно сделать с моим балансом?";
+        let first =
+            json!({"session":login["session"],"message":q,"chain":"avalanche","evm_address":EVM});
+        let (status, response) = call(&api, "POST", "/v1/chat", first, token(&login)).await;
+        assert_eq!(status, 200);
+        let wire = received.try_recv().unwrap();
+        assert!(wire["body"]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("language of the current question"));
+        let ctx = context(&wire);
+        assert_eq!(ctx["question"], q);
+        assert_eq!(ctx["address"], EVM);
+        assert_eq!(ctx["balances"]["AVAX"], "1");
+        assert_eq!(ctx["avalanche"]["aave"]["healthFactor"], "2");
+        assert_eq!(ctx["avalanche"]["uniswapNfts"], "3");
+        assert_eq!(ctx["suggestions"], response["suggestions"]);
+        assert_eq!(
+            response["suggestions"][0]["command"],
+            "Swap 0.098 AVAX to native USDC with 1% slippage"
+        );
+        assert!(response["plan"].is_null() && response["action"].is_null());
+        let next = "¿Cómo funcionan los préstamos?";
+        let second = json!({"session":login["session"],"message":next});
+        let (status, response) = call(&api, "POST", "/v1/chat", second, token(&login)).await;
+        assert_eq!(status, 200);
+        let ctx = context(&received.try_recv().unwrap());
+        assert_eq!(ctx["question"], next);
+        assert_eq!(ctx["address"], public(215).to_string());
+        assert!(ctx["avalanche"].is_null() && ctx["balances"]["AVAX"].is_null());
+        assert_eq!(ctx["cofferPositions"]["count"], 1);
+        assert_eq!(ctx["kamino"]["depositsUsd"], 2.0);
+        assert_eq!(ctx["balances"]["USDC"], "2");
+        assert_eq!(ctx["suggestions"], response["suggestions"]);
+        assert!(received.is_empty());
+    }
+
+    #[tokio::test]
     async fn wallet_and_device_boundaries_hold_for_reads_chat_history_and_reset() {
         let (_, api, mut received) = api("local").await;
         let shared = Uuid::new_v4();
@@ -1627,7 +1718,10 @@ mod guardrails {
                 assert_eq!(code, 200);
                 assert_eq!(
                     reply,
-                    json!({"session":login["session"],"answer":text,"action":null,"plan":null})
+                    json!({"session":login["session"],"answer":text,"action":null,"plan":null,
+                     "suggestions":[{"command":"Quote 0.099 SOL to USDC","demo":false},
+                       {"command":"Kamino supply 0.25 USDC","demo":false},
+                       {"command":"Quote 0.1 USDC to SOL","demo":false}]})
                 );
                 assert_eq!(history["history"], json!([[question, text]]));
             } else {

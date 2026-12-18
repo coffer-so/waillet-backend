@@ -19,11 +19,22 @@
     if (!value) throw new Error("Unverified or expired transaction.");
   }
 
+  // Match the entire original swap instruction before normalizing decimal commas.
+  function russianSwap(command) {
+    const fields = command.match(/^(?:обменяй|свапни|поменяй) ([0-9]+(?:[.,][0-9]{1,18})?) (w?avax) на (?:нативный )?usdc(?: с проскальзыванием ([0-9]+(?:[.,][0-9]{1,2})?)%)?(?: (?:в сети|на) avalanche)?$/);
+    if (!fields || fields[1].length > 40 || fields[3]?.length > 40) return null;
+    fields[1] = fields[1].replace(",", ".");
+    if (fields[3]) fields[3] = fields[3].replace(",", ".");
+    return fields;
+  }
+
   function transaction(plan, message) {
     requireMatch(plan?.kind === "avalanche-swap" && plan.chainId === 43114);
     requireMatch(eth.getAddress(plan.from) === wallet.address && eth.getAddress(plan.to) === router);
     const command = message.trim().toLowerCase().replace(/\s+/g," ").replace(/[.!?]$/, "");
-    const fields = command.match(/^(?:please |can you )?(?:uniswap )?swap ([0-9]+(?:\.[0-9]+)?) (w?avax) (?:to|for|into|->) (?:native )?usdc(?: on avalanche)?(?: with ([0-9]+(?:\.[0-9]{1,2})?)% slippage)?$/);
+    // The Rust parser accepts the chain either before or after slippage, once.
+    const normalized = command.replace(/( with [0-9]+(?:\.[0-9]{1,2})?% slippage) on avalanche$/, " on avalanche$1");
+    const fields = russianSwap(command) ?? normalized.match(/^(?:please |can you )?(?:uniswap )?swap ([0-9]+(?:\.[0-9]+)?) (w?avax) (?:to|for|into|->) (?:native )?usdc(?: on avalanche)?(?: with ([0-9]+(?:\.[0-9]{1,2})?)% slippage)?$/);
     requireMatch(fields && plan.tokenIn === fields[2].toUpperCase() && plan.tokenOut === "USDC");
     const amount = eth.parseUnits(fields[1], 18);
     const bps = fields[3] === undefined ? 50 : Number(eth.parseUnits(fields[3], 2));

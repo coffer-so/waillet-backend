@@ -10,9 +10,9 @@ use spl_associated_token_account_client::address::get_associated_token_address;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-const MAINNET: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
-const SPL: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
-const TOKEN_2022: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+pub(crate) const MAINNET: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+pub(crate) const SPL: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+pub(crate) const TOKEN_2022: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
 pub(super) fn address(text: &str) -> Result<Pubkey> {
     let owner: Pubkey = text.parse().map_err(|_| Failure::Invalid)?;
@@ -49,7 +49,7 @@ pub(super) struct Asset {
     pub program: &'static str,
 }
 
-fn combine(rows: &Value, owner: &Pubkey, program: Pubkey) -> Result<Vec<Asset>> {
+pub(crate) fn combine(rows: &Value, owner: &Pubkey, program: Pubkey) -> Result<Vec<Asset>> {
     let mut totals = BTreeMap::<String, (u64, u8)>::new();
     for row in rows["value"].as_array().ok_or(Failure::Provider)? {
         let account = &row["account"];

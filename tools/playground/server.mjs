@@ -2,6 +2,7 @@ import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
+import safeSuggestions from "./chat.js";
 
 const host = "127.0.0.1:4178";
 const origin = "http://" + host;
@@ -102,7 +103,10 @@ async function action(wallet, route, data, send) {
   if (reply.session !== wallet.session || typeof reply.answer !== "string" || !reply.answer.trim()) {
     throw new Problem(502);
   }
-  return {answer:reply.answer, plan:reply.plan ?? null, action:reply.action ?? null};
+  const result = {answer:reply.answer, plan:reply.plan ?? null, action:reply.action ?? null};
+  const suggestions = safeSuggestions(reply.suggestions, body.chain);
+  if (suggestions.length) result.suggestions = suggestions;
+  return result;
 }
 
 async function parseBody(req) {

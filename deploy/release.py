@@ -19,9 +19,15 @@ STATE = Path("/var/lib/waillet")
 ENV = Path("/etc/waillet/.env")
 FILES = {"telegram", "cwallet-backend", "waillet-smoke"}
 PROVIDERS = {"openrouter", "venice"}
+PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
+PUBLIC_AVALANCHE_RPC = "https://api.avax.network/ext/bc/C/rpc"
+GETBLOCK_RPC = re.compile(
+    r"https://shared\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.getblock\.io/[A-Za-z0-9_-]+/?"
+)
 CONFIG_KEYS = {
     "WAILLET_PROVIDER", "WAILLET_DAILY_TOKEN_LIMIT", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
     "OPENROUTER_MODEL", "OPENROUTER_API_KEY", "VENICE_MODEL", "VENICE_API_KEY",
+    "CWALLET_RPC_URL", "CWALLET_AVALANCHE_RPC_URL", "CWALLET_ETHEREUM_RPC_URL",
 }
 LIMIT = 48 * 1024 * 1024
 BASE = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root"}
@@ -47,6 +53,11 @@ def parse(raw):
     return config
 
 
+def allowed_rpc(url, default=None):
+    # project() appends one LF. The API reads at most 2,048 bytes, including the LF.
+    return url == default or (len(url) <= 2047 and GETBLOCK_RPC.fullmatch(url) is not None)
+
+
 def settings(config, directory, image):
     require(config.keys() <= CONFIG_KEYS)
     provider = config["WAILLET_PROVIDER"]
@@ -58,8 +69,16 @@ def settings(config, directory, image):
     limit = config["WAILLET_DAILY_TOKEN_LIMIT"]
     require(re.fullmatch(r"[a-zA-Z0-9._:/-]{1,200}", model))
     require(re.fullmatch("[1-9][0-9]{0,15}", limit))
-    private = {"provider_key": credential, "telegram_token": config["TELEGRAM_TOKEN"],
-               "telegram_chat_id": config["TELEGRAM_CHAT_ID"]}
+    # A regional endpoint embeds a credential. Never put it in Compose or current.json.
+    rpc = config.get("CWALLET_RPC_URL", PUBLIC_RPC)
+    require(allowed_rpc(rpc, PUBLIC_RPC))
+    avalanche = config.get("CWALLET_AVALANCHE_RPC_URL", PUBLIC_AVALANCHE_RPC)
+    require(allowed_rpc(avalanche, PUBLIC_AVALANCHE_RPC))
+    # Ethereum is reserved for a future integration. Only validate the host setting.
+    if "CWALLET_ETHEREUM_RPC_URL" in config:
+        require(allowed_rpc(config["CWALLET_ETHEREUM_RPC_URL"]))
+    private = {"provider_key": credential, "solana_rpc": rpc, "avalanche_rpc": avalanche,
+               "telegram_token": config["TELEGRAM_TOKEN"], "telegram_chat_id": config["TELEGRAM_CHAT_ID"]}
     require(all(private.values()))
     public = dict(WAILLET_IMAGE=image, WAILLET_PROVIDER=provider, WAILLET_MODEL=model,
                   WAILLET_DAILY_TOKEN_LIMIT=limit, WAILLET_BOT_UID="10001", WAILLET_KEY_UID="10001",

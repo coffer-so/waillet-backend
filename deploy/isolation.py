@@ -39,7 +39,8 @@ def _mounts(container, telegram, directory):
     host = container["HostConfig"]
     _require(host.get("Tmpfs", {}) == (MONITOR if telegram else {}))
     _require(sorted(host["Binds"] or []) == ([] if telegram else sorted(API_BINDS)))
-    secrets = ("telegram_token", "telegram_chat_id") if telegram else ("provider_key",)
+    secrets = (("telegram_token", "telegram_chat_id") if telegram else
+               ("provider_key", "solana_rpc", "avalanche_rpc"))
     expected = {"/run/secrets/" + name: ("bind", directory + "/" + name) for name in secrets}
     # Check the requested secret mounts as well as Docker's resolved mount list.
     _require(len(host["Mounts"]) == len(expected))

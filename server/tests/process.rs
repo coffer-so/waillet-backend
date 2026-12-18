@@ -213,3 +213,59 @@ fn cloud_preflight_runs_without_database_and_never_echoes_credentials() {
     assert!(out.status.success());
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
+
+#[test]
+fn rpc_configuration_is_exclusive_and_errors_are_redacted() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let file = std::env::temp_dir().join(format!("rpc-canary-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&file, "https://shared.region.getblock.io/fixture-canary/\n").unwrap();
+    let verify = |command: &mut Command, valid: bool| {
+        let result = command.arg("--check-provider").output().unwrap();
+        assert_eq!(result.status.success(), valid);
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("canary"));
+        if valid {
+            assert!(result.stderr.is_empty());
+        }
+    };
+    let solana = "CWALLET_RPC_URL_FILE";
+    let avalanche = "CWALLET_AVALANCHE_RPC_URL_FILE";
+    let direct = "CWALLET_RPC_URL";
+    verify(&mut api(), true);
+    verify(api().env(direct, "http://127.0.0.1:8899"), true);
+    verify(
+        api().env(direct, "https://custom.invalid/rpc?key=fixture-canary"),
+        true,
+    );
+    verify(api().env(solana, &file).env(avalanche, &file), true);
+    verify(
+        api()
+            .env(direct, "https://custom.invalid")
+            .env(solana, &file),
+        false,
+    );
+    verify(api().env(direct, "").env(solana, &file), false);
+    verify(
+        api()
+            .env("CWALLET_AVALANCHE_RPC_URL", "https://custom.invalid")
+            .env(avalanche, &file),
+        false,
+    );
+    for name in [solana, avalanche, direct] {
+        verify(api().env(name, ""), false);
+        verify(
+            api().env(name, OsStr::from_bytes(b"fixture-canary\xff")),
+            false,
+        );
+    }
+    std::fs::write(
+        &file,
+        "https://shared.region.getblock.io/fixture-canary?extra",
+    )
+    .unwrap();
+    for name in [solana, avalanche] {
+        verify(api().env(name, &file), false);
+    }
+    std::fs::remove_file(&file).unwrap();
+    verify(api().env(solana, &file), false);
+}

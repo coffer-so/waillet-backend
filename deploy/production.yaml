@@ -8,6 +8,11 @@ services:
     env_file: !reset []
     environment:
       WAILLET_TRUSTED_PROXY_IP: 172.30.58.1
+      CWALLET_RPC_URL_FILE: /run/secrets/solana_rpc
+      CWALLET_AVALANCHE_RPC_URL_FILE: /run/secrets/avalanche_rpc
+    secrets:
+      - solana_rpc
+      - avalanche_rpc
     mem_limit: 240m
     pids_limit: 96
   telegram:
@@ -21,6 +26,10 @@ networks:
         - subnet: 172.30.58.0/28
           gateway: 172.30.58.1
 secrets:
+  solana_rpc:
+    file: ${WAILLET_SECRETS:?Set runtime directory}/solana_rpc
+  avalanche_rpc:
+    file: ${WAILLET_SECRETS:?Set runtime directory}/avalanche_rpc
   telegram_token:
     file: ${WAILLET_SECRETS:?Set runtime directory}/telegram_token
   telegram_chat_id:

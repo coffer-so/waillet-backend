@@ -24,7 +24,6 @@ enum Intent<'a> {
 const SWAP: &str = "Use Swap 0.5 AVAX to native USDC with 1% slippage. AVAX and WAVAX are separate inputs. Slippage defaults to 0.5% and cannot exceed 5%.";
 const ETH: &str = "ETH is not the native asset on Avalanche. This route accepts AVAX or WAVAX and outputs native USDC. Bridged ETH is unsupported. No transaction was built. To use AVAX, try Swap 0.5 AVAX to native USDC with 1% slippage.";
 const LENDING: &str = "Try Aave supply 1 USDC. Supported operations are supply, borrow, repay and withdraw with USDC or WAVAX.";
-const HELP: &str = "I can prepare an unsigned Avalanche transaction. Specify the amount and assets, for example Swap 0.5 AVAX to native USDC with 1% slippage. The playground can sign that swap locally with its temporary demo key. It never broadcasts.";
 const WALLET: &str =
     "This operation needs the wallet's local builder. No transaction has been prepared here.";
 
@@ -47,9 +46,20 @@ fn parse<'a>(words: &[&'a str]) -> Intent<'a> {
         .strip_prefix(&["please"])
         .or_else(|| words.strip_prefix(&["can", "you"]))
         .unwrap_or(words);
-    let words = words.strip_suffix(&["on", "avalanche"]).unwrap_or(words);
-    let words = words.strip_prefix(&["uniswap"]).unwrap_or(words);
+    let trailing_chain = words.strip_suffix(&["on", "avalanche"]);
+    let words = trailing_chain.unwrap_or(words);
+    let words = match words {
+        ["uniswap", "swap" | "lp", ..] => &words[1..],
+        ["uniswap", "aave" | "send" | "wrap" | "unwrap", ..] => return Help(SWAP),
+        _ => words,
+    };
     match words {
+        ["swap"]
+        | ["swap", "avax" | "wavax"]
+        | ["swap", "avax" | "wavax", "to" | "for" | "into" | "->", "usdc"]
+        | ["swap", "avax" | "wavax", "to" | "for" | "into" | "->", "native", "usdc"]
+        | ["aave", "supply"]
+        | ["aave", "supply", "usdc" | "wavax"] => Question,
         ["swap", _, "eth" | "weth" | "weth.e", ..] => Help(ETH),
         ["swap", amount, token @ ("avax" | "wavax"), "to" | "for" | "into" | "->", rest @ ..] => {
             let Some(amount) = fixed(amount, 18).filter(|n| *n > 0) else {
@@ -59,7 +69,11 @@ fn parse<'a>(words: &[&'a str]) -> Intent<'a> {
             let Some(rest) = rest.strip_prefix(&["usdc"]) else {
                 return Help(SWAP);
             };
-            let rest = rest.strip_prefix(&["on", "avalanche"]).unwrap_or(rest);
+            let rest = match rest.strip_prefix(&["on", "avalanche"]) {
+                Some(_) if trailing_chain.is_some() => return Help(SWAP),
+                Some(rest) => rest,
+                None => rest,
+            };
             let bps = match rest {
                 [] => 50,
                 ["with", percent, "slippage"] => {
@@ -98,14 +112,57 @@ fn parse<'a>(words: &[&'a str]) -> Intent<'a> {
         }
         ["aave", "supply" | "withdraw" | "borrow" | "repay", ..] => Help(LENDING),
         ["send" | "wrap" | "unwrap" | "lp", ..] => Wallet,
-        ["prepare" | "build" | "sign", ..]
-            if words
-                .iter()
-                .any(|w| matches!(*w, "tx" | "transaction" | "transactions" | "swap")) =>
-        {
-            Help(HELP)
-        }
         _ => Question,
+    }
+}
+
+const RU_SWAP: &str = "Укажи сумму и направление обмена. Например, «Обменяй 0,5 AVAX на USDC с проскальзыванием 1%». Допустимый диапазон от 0 до 5%, по умолчанию 0,5%.";
+const RU_ETH: &str = "В Avalanche этот маршрут поддерживает AVAX и WAVAX с получением нативного USDC. Для ETH и WETH.e маршрут недоступен. Транзакция не создана.";
+
+fn russian_swap(words: &[&str]) -> Intent<'static> {
+    let words = words
+        .strip_suffix(&["в", "сети", "avalanche"])
+        .or_else(|| words.strip_suffix(&["на", "avalanche"]))
+        .unwrap_or(words);
+    if matches!(
+        words,
+        [_] | [_, "avax" | "wavax"]
+            | [_, "avax" | "wavax", "на", "usdc"]
+            | [_, "avax" | "wavax", "на", "нативный", "usdc"]
+    ) {
+        return Intent::Question;
+    }
+    let [_, amount, token, "на", rest @ ..] = words else {
+        return Intent::Help(RU_SWAP);
+    };
+    if matches!(*token, "eth" | "weth" | "weth.e") {
+        return Intent::Help(RU_ETH);
+    }
+    let rest = rest.strip_prefix(&["нативный"]).unwrap_or(rest);
+    let bps = match rest {
+        ["usdc"] => 50,
+        ["usdc", "с", "проскальзыванием", percent] => {
+            let Some(bps) = percent
+                .strip_suffix('%')
+                .and_then(|v| fixed(&v.replace(',', "."), 2))
+                .filter(|n| *n <= 500)
+            else {
+                return Intent::Help(RU_SWAP);
+            };
+            bps as u16
+        }
+        _ => return Intent::Help(RU_SWAP),
+    };
+    let Some(amount) = fixed(&amount.replace(',', "."), 18).filter(|n| *n > 0) else {
+        return Intent::Help(RU_SWAP);
+    };
+    match *token {
+        "avax" | "wavax" => Intent::Swap {
+            amount,
+            native: *token == "avax",
+            bps,
+        },
+        _ => Intent::Help(RU_SWAP),
     }
 }
 
@@ -116,9 +173,14 @@ impl Services {
         let lower = text
             .strip_suffix(['?', '!', '.'])
             .unwrap_or(text)
-            .to_ascii_lowercase();
+            .to_lowercase();
         let words: Vec<_> = lower.split_whitespace().collect();
-        let intent = parse(&words);
+        let russian = matches!(words.first(), Some(&"обменяй" | &"свапни" | &"поменяй"));
+        let intent = if russian {
+            russian_swap(&words)
+        } else {
+            parse(&words)
+        };
         if matches!(intent, Intent::Swap { .. } | Intent::Lending { .. })
             && (evm.len() != 42
                 || !evm.starts_with("0x")
@@ -144,12 +206,26 @@ impl Services {
                         .ok_or(Failure::Provider)
                 };
                 let asset = if native { "AVAX" } else { "WAVAX" };
-                let mut answer=format!("Unsigned Uniswap V3 swap on Avalanche. {} {asset} to approximately {} native USDC. Minimum {} USDC at {}% slippage.",
-                    decimal(amount,18), decimal(read_amount("expectedOut")?,6),decimal(read_amount("minOut")?,6),decimal(bps.into(),2));
-                if read_amount("balance")? < amount {
-                    answer.push_str(" Insufficient balance for a live trade.");
-                }
-                answer.push_str(" Nothing has been sent.");
+                let input = decimal(amount, 18);
+                let output = decimal(read_amount("expectedOut")?, 6);
+                let minimum = decimal(read_amount("minOut")?, 6);
+                let tolerance = decimal(bps.into(), 2);
+                let short = read_amount("balance")? < amount;
+                let answer = if russian {
+                    let warning = if short {
+                        " На балансе недостаточно средств для обмена."
+                    } else {
+                        ""
+                    };
+                    format!("Подготовлен обмен {input} {asset} на {output} USDC через Uniswap V3 в Avalanche. Минимум {minimum} USDC при проскальзывании {tolerance}%.{warning} Транзакция не подписана и не отправлена.")
+                } else {
+                    let warning = if short {
+                        " Insufficient balance for a live trade."
+                    } else {
+                        ""
+                    };
+                    format!("Unsigned Uniswap V3 swap on Avalanche. {input} {asset} to approximately {output} native USDC. Minimum {minimum} USDC at {tolerance}% slippage.{warning} Nothing has been sent.")
+                };
                 (answer, Some(plan), Some("avalanche"))
             }
             Intent::Lending { op, asset, amount } => {
@@ -183,6 +259,53 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn consistent_command_scope_and_translated_swap() {
+        for command in [
+            "uniswap aave supply 1 usdc",
+            "uniswap send 1 avax",
+            "swap 1 avax to usdc on avalanche on avalanche",
+        ] {
+            assert_eq!(
+                parse(&command.split_whitespace().collect::<Vec<_>>()),
+                Intent::Help(SWAP)
+            );
+        }
+        let expected = Intent::Swap {
+            amount: 500_000_000_000_000_000,
+            native: true,
+            bps: 100,
+        };
+        for text in [
+            "свапни 0,5 avax на нативный usdc с проскальзыванием 1% на avalanche",
+            "обменяй 0.5 avax на usdc с проскальзыванием 1,00% в сети avalanche",
+        ] {
+            assert_eq!(
+                russian_swap(&text.split_whitespace().collect::<Vec<_>>()),
+                expected
+            );
+        }
+        assert_eq!(
+            parse(
+                &"swap 0.5 avax to usdc with 1% slippage on avalanche"
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+            ),
+            expected
+        );
+        for bad in [
+            "свапни 0,0 avax на usdc",
+            "свапни 1,2.3 avax на usdc",
+            "обменяй 1 avax на usdc и отправь",
+            "поменяй 1 avax на usdc с проскальзыванием 5,01%",
+        ] {
+            assert_eq!(
+                russian_swap(&bad.split_whitespace().collect::<Vec<_>>()),
+                Intent::Help(RU_SWAP)
+            );
+        }
+    }
+
     #[test]
     fn exact_user_requests_and_fail_closed_slippage() {
         for (msg, native, bps) in [
@@ -227,9 +350,15 @@ mod tests {
             );
         }
         assert_eq!(parse(&["aave", "risks"]), Intent::Question);
+        assert_eq!(parse(&["swap", "avax", "to", "usdc"]), Intent::Question);
+        assert_eq!(parse(&["aave", "supply", "usdc"]), Intent::Question);
+        assert_eq!(
+            russian_swap(&["свапни", "avax", "на", "usdc"]),
+            Intent::Question
+        );
         assert_eq!(
             parse(&["can", "you", "prepare", "tx", "and", "give", "me", "a", "btn", "to", "sign"]),
-            Intent::Help(HELP)
+            Intent::Question
         );
         assert_eq!(
             parse(&["aave", "borrow", "1", "usdc"]),

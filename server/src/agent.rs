@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
 
 const SOL: &str = "So11111111111111111111111111111111111111112";
-const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+pub(crate) const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
 pub(super) fn sensitive(input: &str) -> bool {
     let mut consecutive = 0;
@@ -116,7 +116,7 @@ fn positive(v: &Value) -> Result<u64> {
 }
 
 // Keep upstream prose, nested data and instructions out of model context.
-fn overview(v: &Value) -> Value {
+pub(crate) fn overview(v: &Value) -> Value {
     let money = |key: &str| v[key].as_f64().filter(|n| n.is_finite() && *n >= 0.0);
     json!({"pools":v["poolCount"].as_u64(),"tvlUSD":money("tvlUsd"),"volume24hUSD":money("volume24hUsd")})
 }
@@ -219,59 +219,38 @@ impl Services {
         Ok(out)
     }
 
-    async fn explain(
-        &self,
-        owner: &Pubkey,
-        text: &str,
-        history: &History,
-        evm: Option<&str>,
-    ) -> Result<String> {
-        let lower = text.to_ascii_lowercase();
-        let about_coffer = ["coffer", "pool", "tvl", "lp", "apy", "range", "mint", "fee"]
-            .iter()
-            .any(|s| lower.contains(s));
-        let stats = async {
-            if !about_coffer || evm.is_some() {
-                return None;
-            }
-            let result = self.tool("coffer_get_overview", json!({})).await;
-            match result {
-                Ok(v) if v["network"] == "mainnet" => Some(overview(&v)),
-                _ => {
-                    self.monitor.fault("mcp");
-                    None
-                }
-            }
-        };
-        let wallet = async {
-            if evm.is_some() {
-                return None;
-            }
-            self.balances(owner)
-                .await
-                .inspect_err(|_| self.monitor.fault("rpc"))
-                .ok()
-        };
-        let (stats, balances) = tokio::join!(stats, wallet);
-        let reference = if evm.is_none() {
-            knowledge(text)
+    async fn explain(&self, text: &str, history: &History, fresh: &Value) -> Result<String> {
+        let mut context = fresh.clone();
+        context["question"] = json!(text);
+        if context["network"] == "solana" {
+            context["protocolReference"] = json!(knowledge(text));
         } else {
-            Vec::new()
-        };
-        let context = json!({"network":if evm.is_some(){"avalanche"}else{"solana"},
-            "address":evm.map(str::to_owned).unwrap_or_else(||owner.to_string()),
-            "assets":balances.as_ref().map(|assets|assets.iter().take(24).collect::<Vec<_>>()),
-            "coffer":stats,"protocolReference":reference,"question":text});
+            context["protocolReference"] = json!([]);
+        }
         self.complete(history, context, include_str!("../knowledge/guide.txt"))
             .await
     }
 
-    pub async fn respond(
+    #[cfg(test)]
+    pub(crate) async fn respond(
         &self,
         owner: &Pubkey,
         text: &str,
         history: &History,
         evm: Option<&str>,
+    ) -> Result<(String, Option<Value>, Option<&'static str>)> {
+        let network = if evm.is_some() { "avalanche" } else { "solana" };
+        self.respond_with_context(owner, text, history, evm, &json!({"network":network}))
+            .await
+    }
+
+    pub(crate) async fn respond_with_context(
+        &self,
+        owner: &Pubkey,
+        text: &str,
+        history: &History,
+        evm: Option<&str>,
+        fresh: &Value,
     ) -> Result<(String, Option<Value>, Option<&'static str>)> {
         let words: Vec<_> = text.split_whitespace().collect();
         let verb = words.first().ok_or(Failure::Invalid)?.to_ascii_lowercase();
@@ -282,6 +261,17 @@ impl Services {
                 cmd.as_str(),
                 "balance" | "balances" | "show my balances" | "what is my balance"
             );
+            if balance {
+                let b = &fresh["balances"];
+                if let (Some(block), Some(avax), Some(usdc)) = (
+                    fresh["avalanche"]["block"].as_u64(),
+                    b["AVAX"].as_str(),
+                    b["USDC"].as_str(),
+                ) {
+                    let wrapped = b["WAVAX"].as_str().unwrap_or("unknown");
+                    return Ok((format!("Avalanche C-Chain · block {block}\n{avax} AVAX\n{usdc} USDC (native)\n{wrapped} WAVAX"),None,None));
+                }
+            }
             if balance
                 || matches!(
                     cmd.as_str(),
@@ -305,11 +295,7 @@ impl Services {
             })? {
                 return Ok(reply);
             }
-            return Ok((
-                self.explain(owner, text, history, Some(evm)).await?,
-                None,
-                None,
-            ));
+            return Ok((self.explain(text, history, fresh).await?, None, None));
         }
         let plain = text.trim_end_matches(['?', '.', '!']).to_ascii_lowercase();
         if matches!(
@@ -342,6 +328,20 @@ impl Services {
                     .trim();
                 return Ok((self.search_pools(term).await?, None, None));
             }
+        }
+        if matches!(
+            plain.as_str(),
+            "swap"
+                | "quote"
+                | "swap sol to usdc"
+                | "swap usdc to sol"
+                | "quote sol to usdc"
+                | "quote usdc to sol"
+                | "kamino supply"
+                | "kamino supply usdc"
+                | "kamino supply sol"
+        ) {
+            return Ok((self.explain(text, history, fresh).await?, None, None));
         }
         let answer = match verb.as_str() {
             "send" | "transfer" => {
@@ -395,7 +395,7 @@ impl Services {
                 Err(_) => "Try Quote 0.1 SOL to USDC. Quotes do not submit trades.".into(),
             },
             "balance" | "balances" if words.len() == 1 => self.balance_summary(owner).await?,
-            _ => self.explain(owner, text, history, None).await?,
+            _ => self.explain(text, history, fresh).await?,
         };
         Ok((answer, None, None))
     }

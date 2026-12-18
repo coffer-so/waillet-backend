@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod advice;
 mod agent;
 mod auth;
 mod avalanche;
@@ -8,6 +9,7 @@ mod guard;
 mod model;
 pub mod monitor;
 mod portfolio;
+mod rpc_config;
 mod session;
 mod upstream;
 mod usage;
@@ -145,9 +147,11 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
     // A restart, fresh token, chain or new device cannot reset this subject's quota.
     // Charge before the first outbound request, even if a provider subsequently fails.
     s.store.admit_chat(&c.sub).await?;
+    let owner = address(&c.sub)?;
+    let fresh = s.services.fresh(&owner, evm).await;
     let (answer, plan, action) = s
         .services
-        .respond(&address(&c.sub)?, text, &convo.history, evm)
+        .respond_with_context(&owner, text, &convo.history, evm, &fresh)
         .await?;
     s.store
         .save(
@@ -162,7 +166,7 @@ async fn chat_turn(s: &App, ip: IpAddr, c: auth::Claims, q: Question) -> Reply {
         )
         .await?;
     Ok(Json(
-        json!({"session":q.session,"answer":answer,"plan":plan,"action":action}),
+        json!({"session":q.session,"answer":answer,"plan":plan,"action":action,"suggestions":fresh["suggestions"]}),
     ))
 }
 
@@ -242,6 +246,7 @@ fn spawn_sweep(weak: std::sync::Weak<Api>, interval: Duration) -> tokio::task::J
 pub fn check_provider(config: &str) -> std::io::Result<()> {
     session::trusted_proxy()
         .map_err(|_| std::io::Error::other("Invalid WAILLET_TRUSTED_PROXY_IP"))?;
+    rpc_config::load()?;
     model::Profile::load(config).map(drop)
 }
 
@@ -250,7 +255,8 @@ pub async fn app(database_url: &str, config: &str) -> std::io::Result<Router> {
 }
 
 pub async fn routers(database_url: &str, config: &str) -> std::io::Result<(Router, Router)> {
-    let services = Services::production(model::Profile::load(config)?);
+    let mut services = Services::production(model::Profile::load(config)?);
+    rpc_config::load()?.apply(&mut services);
     let s = connect(database_url, services)
         .await
         .map_err(|_| std::io::Error::other("CWallet database initialization failed"))?;

@@ -3,6 +3,8 @@ mod aave;
 mod commands;
 mod swap;
 
+mod context;
+
 use crate::{
     upstream::{parse, read},
     Failure, Result, Services,
@@ -42,7 +44,7 @@ fn words<const N: usize>(data: &str) -> Result<[&str; N]> {
     Ok(std::array::from_fn(|i| &hex[64 * i..64 * (i + 1)]))
 }
 
-fn decimal(value: u128, decimals: usize) -> String {
+pub(crate) fn decimal(value: u128, decimals: usize) -> String {
     let mut digits = format!("{value:0width$}", width = decimals + 1);
     digits.insert(digits.len() - decimals, '.');
     digits.trim_end_matches('0').trim_end_matches('.').into()

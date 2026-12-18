@@ -37,7 +37,8 @@ def container(telegram):
             dict(Type="bind", RW=False, Source="/opt/waillet/server/agent.toml",
                  Destination="/app/agent.toml", Propagation="rprivate"),
         ])
-    for key in (("telegram_token", "telegram_chat_id") if telegram else ("provider_key",)):
+    for key in (("telegram_token", "telegram_chat_id") if telegram else
+                ("provider_key", "solana_rpc", "avalanche_rpc")):
         source = "/var/lib/waillet/mount-a_b23456/" + key
         path = "/run/secrets/" + key
         mounts.append(dict(Type="bind", Source=source, Destination=path, RW=False, Propagation="rprivate"))
@@ -107,6 +108,30 @@ class Isolation(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], 5)
         self.assertTrue(kwargs["check"])
         self.assertEqual(self.stat.call_count, 3)
+
+    def test_rpc_files_must_be_read_only_and_api_only(self):
+        for index in (-1, -2):
+            self.check_rpc_file(index)
+
+    def check_rpc_file(self, index):
+        for change in ("missing", "writable", "resolved_writable", "substituted", "exposed_to_watcher"):
+            api, watcher = deepcopy(self.containers)
+            direct = api["HostConfig"]["Mounts"]
+            resolved = api["Mounts"]
+            if change == "missing":
+                direct.pop(index)
+                resolved.pop(index)
+            elif change == "writable":
+                direct[index]["ReadOnly"] = False
+            elif change == "resolved_writable":
+                resolved[index]["RW"] = True
+            elif change == "substituted":
+                resolved[index]["Source"] = resolved[-3]["Source"]
+            else:
+                watcher["HostConfig"]["Mounts"].append(direct[index])
+                watcher["Mounts"].append(resolved[index])
+            self.command.return_value = output([api, watcher])
+            self.reject()
 
     def test_reject_unsafe_containers(self):
         for key, value in (("Pid", 1), ("Pid", "101"), ("Name", "/other"), ("Id", "other"),

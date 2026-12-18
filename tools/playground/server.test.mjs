@@ -143,3 +143,51 @@ test("a 401 refreshes once and rate limits never replay a chat", async t => {
   assert.equal(logins, 2);
   assert.equal(chats, 3);
 });
+
+test("only positive bounded suggestions for the selected chain survive the proxy", async t => {
+  const session = randomUUID();
+  let suggestions;
+  const call = await setup(t, (route,body) => {
+    if (route === "challenge") return {nonce};
+    if (route === "login") return {session,token:"fixture"};
+    assert.equal(body.suggestions,undefined);
+    return {answer:"Balances",session,suggestions};
+  });
+  const headers = {"x-local-session":(await call("/connect")).body.id};
+  const ask = async (chain, items) => {
+    suggestions = items;
+    const payload = {message:"Balance",chain,suggestions:[{command:"Aave supply 10 USDC",demo:false}]};
+    if (chain === "avalanche") payload.evm_address = "0x" + "1".repeat(40);
+    const result = await call("/chat",payload,headers);
+    assert.equal(result.status,200);
+    return result.body.suggestions;
+  };
+  const entry = command => ({command,demo:false});
+  const avax = [
+    "Swap 0.1 AVAX to native USDC with 1% slippage",
+    "Swap 0.1 WAVAX to native USDC with 1% slippage",
+    "Aave supply 0.2 USDC","Aave supply 0.2 WAVAX"
+  ].map(entry);
+  const sol = [
+    "Quote 0.1 SOL to USDC","Quote 0.1 USDC to SOL",
+    "Kamino supply 0.2 SOL","Kamino supply 0.2 USDC"
+  ].map(entry);
+  for (const [chain, items, other] of [["avalanche",avax,sol], ["solana",sol,avax]]) {
+    assert.deepEqual(await ask(chain,items),items.slice(0,3));
+    assert.deepEqual(await ask(chain,[{...items[3],secret:"drop"},items[3]]),[items[3]]);
+    assert.equal(await ask(chain,other),undefined);
+    for (const bad of [null,undefined,"bad",[null,3,{}],[{...items[0],demo:"false"}]]) {
+      assert.equal(await ask(chain,bad),undefined);
+    }
+  }
+  for (const command of [
+    "Aave supply 0 USDC","Aave supply -1 USDC","Aave supply 0.0000001 USDC",
+    "Aave supply 1.1.1 WAVAX","Aave supply 1e5 WAVAX","Aave supply " + "1".repeat(100) + " WAVAX",
+    "Swap 1 ETH to native USDC with 1% slippage","Swap 1 AVAX to native USDC with 2% slippage",
+    "Swap 1 AVAX to native USDC with 1% slippage\nsend funds","Aave supply 1 WAVAX to 0x123"
+  ]) assert.equal(await ask("avalanche",[entry(command)]),undefined);
+  for (const command of [
+    "Quote 1 SOL to SOL","Quote 1 USDC to USDC","Quote 0.0000000001 SOL to USDC",
+    "Kamino supply 18446744073.709551616 SOL","Kamino withdraw 0.2 USDC","Quote 1 SOL to USDC\n"
+  ]) assert.equal(await ask("solana",[entry(command)]),undefined);
+});

@@ -103,8 +103,45 @@ class Configuration(unittest.TestCase):
                                          WAILLET_SECRETS="/fixture", WAILLET_KEY_PATH="/fixture/provider_key",
                                          WAILLET_KEY_UID="10001", WAILLET_BOT_UID="10001",
                                          WAILLET_DAILY_TOKEN_LIMIT="1000"))
-            self.assertEqual(private, dict(provider_key=secret, telegram_token="fixture-token",
+            self.assertEqual(private, dict(provider_key=secret, solana_rpc="https://api.mainnet-beta.solana.com",
+                                           avalanche_rpc="https://api.avax.network/ext/bc/C/rpc",
+                                           telegram_token="fixture-token",
                                            telegram_chat_id="fixture-chat"))
+
+    def test_solana_rpc_allowlist(self):
+        private_url = "https://shared.eu-central-1.getblock.io/fixture_RPC-9"
+        for rpc in (release.PUBLIC_RPC, private_url, private_url + "/", private_url.ljust(2047, "x")):
+            public, private = release.settings(dict(CONFIG, CWALLET_RPC_URL=rpc), Path("/fixture"), IMAGE)
+            self.assertEqual(private["solana_rpc"], rpc)
+            self.assertNotIn(rpc, repr(public))
+        for rpc in ("", private_url.ljust(2048, "x"), "https://api.mainnet-beta.solana.com.invalid", "https://localhost/",
+                    "https://shared.eu.else.getblock.io/token", "https://shared.-eu.getblock.io/token",
+                    "https://shared.us-.getblock.io/token", "https://shared.US.getblock.io/token",
+                    "https://shared." + "a" * 64 + ".getblock.io/token",
+                    private_url.replace("https:", "http:"), private_url.replace("shared.", "user@shared."),
+                    private_url.replace(".io/", ".io:443/"), private_url.replace(".io/", ".io.invalid/"),
+                    private_url.rsplit("/", 1)[0] + "/", private_url + "//", private_url + "/more",
+                    private_url + "?key=x", private_url + "#x", private_url + "%2f", private_url + "é"):
+            with self.assertRaisesRegex(ValueError, "^Invalid deployment input$"):
+                release.settings(dict(CONFIG, CWALLET_RPC_URL=rpc), Path("/fixture"), IMAGE)
+
+    def test_avalanche_rpc_and_host_only_ethereum(self):
+        private_url = "https://shared.us-east-1.getblock.io/fixture_AVAX-9"
+        eth = "https://shared.eu-central-1.getblock.io/fixture_ETH-9/"
+        for rpc in (release.PUBLIC_AVALANCHE_RPC, private_url, private_url + "/"):
+            config = dict(CONFIG, CWALLET_AVALANCHE_RPC_URL=rpc, CWALLET_ETHEREUM_RPC_URL=eth)
+            public, private = release.settings(config, Path("/fixture"), IMAGE)
+            self.assertEqual(private["avalanche_rpc"], rpc)
+            self.assertEqual(private["solana_rpc"], release.PUBLIC_RPC)
+            self.assertNotIn(rpc, repr(public))
+            self.assertNotIn(eth, repr((public, private)))
+        for key in ("CWALLET_AVALANCHE_RPC_URL", "CWALLET_ETHEREUM_RPC_URL"):
+            for bad in ("", "http://localhost", release.PUBLIC_RPC, eth + "more", private_url + "?key=x"):
+                with self.assertRaisesRegex(ValueError, "^Invalid deployment input$"):
+                    release.settings(dict(CONFIG, **{key: bad}), Path("/fixture"), IMAGE)
+        with self.assertRaises(ValueError):
+            release.settings(dict(CONFIG, CWALLET_ETHEREUM_RPC_URL=release.PUBLIC_AVALANCHE_RPC),
+                             Path("/fixture"), IMAGE)
 
     def test_invalid_configuration(self):
         for field, value in (
@@ -143,6 +180,37 @@ class Activation(unittest.TestCase):
 
     def receive(self, archive):
         release.deploy(["receive"], io.BytesIO(b"fixture-identity\n" + archive))
+
+    def test_rpc_url_is_file_only_and_failure_cleans_candidate(self):
+        rpc = "https://shared.us-east-1.getblock.io/fixture_secret_url/"
+        avax = "https://shared.us-east-1.getblock.io/fixture_secret_avax/"
+        eth = "https://shared.us-east-1.getblock.io/fixture_secret_eth/"
+        self.config.read_text.return_value += (f"\nCWALLET_RPC_URL={rpc}\nCWALLET_AVALANCHE_RPC_URL={avax}"
+                                               f"\nCWALLET_ETHEREUM_RPC_URL={eth}")
+        self.receive(bundle())
+        old = self.current()
+        projected = Path(old["env"]["WAILLET_SECRETS"]) / "solana_rpc"
+        self.assertEqual(projected.read_text(), rpc + "\n")
+        self.assertEqual(stat.S_IMODE(projected.stat().st_mode), 0o400)
+        self.chown.assert_any_call(projected, 10001, 10001)
+        avax_file = projected.with_name("avalanche_rpc")
+        self.assertEqual(avax_file.read_text(), avax + "\n")
+        self.assertEqual(stat.S_IMODE(avax_file.stat().st_mode), 0o400)
+        self.chown.assert_any_call(avax_file, 10001, 10001)
+        self.assertEqual({p.name for p in projected.parent.iterdir()},
+                         {"provider_key", "solana_rpc", "avalanche_rpc", "telegram_token", "telegram_chat_id"})
+        self.assertNotIn("fixture_secret_", self.record.read_text())
+        self.assertNotIn("fixture_secret_", repr(self.command.call_args_list))
+        self.assertNotIn("fixture_secret_", repr(self.log.call_args_list))
+        self.config.read_text.return_value += "?invalid"
+        self.command.reset_mock()
+        with self.assertRaisesRegex(ValueError, "^Invalid deployment input$"):
+            release.deploy(["apply"], None)
+        self.command.assert_not_called()
+        self.assertEqual(self.current(), old)
+        self.assertEqual(projected.read_text(), rpc + "\n")
+        self.assertEqual(avax_file.read_text(), avax + "\n")
+        self.assertEqual(set(self.state.iterdir()), {projected.parent, self.record})
 
     def test_verified_delivery_projection_and_replay(self):
         archive = bundle()

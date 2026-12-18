@@ -10,7 +10,7 @@ The wallet calls a single HTTPS origin. It proves control of a Solana public key
 
 | User request | Backend response | Wallet or operator responsibility |
 | --- | --- | --- |
-| Ask a question | Plain English text from the active model with bounded server context | Render as text. Never execute instructions parsed from an answer. |
+| Ask a question | A plain-text response in the current question’s language, with bounded wallet context | Render as text. Never execute instructions parsed from an answer. |
 | Show balances | Structured Solana mainnet balances or a short chat summary | Format raw values locally. Token-2022 is read-only. |
 | Find pools, read positions or compare prices | Coffer MCP, Kamino, optional Vybe and Jupiter lookups, presented as text | Allow partial results. The service has no general DEX inventory or universal routing engine. |
 | Send SOL or classic SPL | Unsigned single-instruction Solana message, block height, fee and decoded fields | Decode independently, verify, simulate, show effects, obtain approval, sign locally, submit and confirm through RPC. |
@@ -24,7 +24,7 @@ The browser extension is developed separately. The one-minute auto-lock, seed ge
 
 1. A wallet background context presents a public Solana address and a stable random installation ID. It signs a fixed login challenge locally and keeps the returned bearer credential in memory.
 2. Cloudflare forwards HTTPS to Nginx. The origin accepts the expected host and SNI, restricts ingress to Cloudflare and local probes, replaces forwarding headers and proxies only listed paths. The API accepts one literal client IP only from its configured Docker gateway. Other peers use their socket IP.
-3. Rust validates the credential, chain, message, request budget and current PostgreSQL conversation. Protocol commands run deterministic code. Unmatched questions can use the configured model. The model has no direct access to wallet signing methods, arbitrary tools or the database.
+3. Rust validates the credential, chain, message, request budget and current PostgreSQL conversation. Each admitted turn refreshes the active wallet. Protocol commands run deterministic code. Unmatched questions can use the configured model. The model has no direct access to wallet signing methods, arbitrary tools or the database.
 4. The service tries to save the answer against the same session and revision. A stale write fails with HTTP 409. The wallet receives JSON and decides whether to render text, verify a transfer proposal or open a supported action screen.
 5. The separate Telegram process reads a private numeric snapshot. The database and telemetry endpoint have no published network ports.
 
@@ -186,7 +186,7 @@ Send the same three strings and `signature`, the 64 raw signature bytes encoded 
 
 - `token` is an HS256 JWT. Claims are `sub` (Solana address), `device` (UUID), `iss` (`cwallet`), `aud` (`cwallet-agent`) and `exp` (Unix seconds, issued for 900 seconds with zero validation leeway). Treat it as an opaque bearer credential. A server restart invalidates all tokens. On `401` obtain a fresh challenge and sign in again. There is no refresh endpoint.
 - `session` is the active chat UUIDv4 for the address and device. It is separate from the JWT. Reauthentication resumes an unexpired conversation for that pair. Both supported chains use the same conversation.
-- `history` is an array of up to six `[question, answer]` string pairs, oldest first. For example, `[["Balance","Solana mainnet\n0 SOL"]]`. Avalanche questions are stored with an `[Avalanche] ` prefix. History does not contain proposal objects or action fields. Never reconstruct signing requests from it.
+- `history` is an array of up to six `[question, answer]` string pairs, oldest first. For example, `[["Balance","Solana mainnet\n0 SOL"]]`. Avalanche questions are stored with an `[Avalanche] ` prefix. History omits plans, action selectors and suggestions. Never reconstruct signing requests from it.
 
 ## Authenticated requests
 
@@ -247,7 +247,11 @@ Example Solana request and `200 OK` response for the balances above.
   "session": "2e8fb797-d125-40ff-bfa0-53a79d5f33df",
   "answer": "Solana mainnet\n1.25 SOL\n2.5 AsHS…Sh13\n0 6Puq…EQvC",
   "plan": null,
-  "action": null
+  "action": null,
+  "suggestions": [
+    {"command":"Quote 0.124 SOL to USDC","demo":false},
+    {"command":"Kamino supply 0.31 SOL","demo":false}
+  ]
 }
 ```
 
@@ -267,13 +271,20 @@ Example Avalanche request and illustrative `200 OK` explanation.
   "session": "2e8fb797-d125-40ff-bfa0-53a79d5f33df",
   "answer": "A network fee pays for processing a transaction.",
   "plan": null,
-  "action": null
+  "action": null,
+  "suggestions": []
 }
 ```
 
-All four keys are present. `session` echoes the request UUID. Render `answer` as plain text. Model answers are trimmed and truncated to 1,800 Unicode scalar values. Deterministic replies can have different lengths. `plan` can hold an unsigned Solana transfer, an Avalanche transaction request or null. `action` is null or one of `"coffer"`, `"jupiter"`, `"kamino"` and `"avalanche"`. An Avalanche plan also has `action: "avalanche"` for wallet compatibility. Validate the plan kind against the selected chain and original input. A successful response never authorizes signing or confirms a broadcast.
+All five keys are present. `session` echoes the request UUID. Render `answer` as plain text. Model answers are trimmed and truncated to 1,800 Unicode scalar values. Deterministic replies can have different lengths. `plan` can hold an unsigned Solana transfer, an Avalanche transaction request or null. `action` is null or one of `"coffer"`, `"jupiter"`, `"kamino"` and `"avalanche"`. An Avalanche plan also has `action: "avalanche"` for wallet compatibility. Validate the plan kind against the selected chain and original input. A successful response never authorizes signing or confirms a broadcast.
 
-Send one chat at a time per conversation. After bearer validation the API allows 25 seconds for admission, upstream calls and persistence, with at most six outbound requests including at most one model call. A result saves only if the session and revision still match. Ignore late responses after a wallet, chain or session change. After a timeout, reauthenticate to reconcile history before resending. The chat endpoint has no idempotency key.
+`suggestions` contains zero to three editable examples. Each has a `command` string and a `demo` boolean. Clicking a suggestion in the playground fills the input. The user must submit it separately. Never derive a plan from an answer, auto-submit a suggestion, or treat it as approval. Discard old suggestions when starting another turn, changing wallet, chain or address, or resetting the chat. Older servers may omit this field.
+
+- The backend chooses amounts with integer arithmetic, keeping 0.01 SOL or 0.02 AVAX for fees and offering 10% or 25% of the remaining native balance or a supported token balance. It rounds down to four decimal places and skips zero amounts. These buffers are estimates. Check actual fees, spendable balances, liquidity and protocol limits again before signing.
+- `demo: false` indicates a balance-based example. Insufficient native gas or an unknown native balance suppresses these examples. An unavailable token is never used to size a suggestion. Solana USDC examples use only the verified, initialized classic SPL associated token account. The displayed total can also include balances in other accounts.
+- `demo: true` indicates illustrative amounts. These require zero tracked balances and successful position reads. Solana requires a complete asset list, no Coffer positions or value, and no Kamino primary-market obligations. Avalanche requires no Aave collateral or debt and no Uniswap V3 position NFTs. For example, `{"command":"Swap 0.5 AVAX to native USDC with 1% slippage","demo":true}`. Other assets or positions may exist outside the tracked sources. Never fund a demo address.
+
+Send one chat at a time per conversation. After bearer validation the API allows 25 seconds for admission, upstream calls and persistence, with up to five HTTP requests for the wallet refresh and up to six for the selected operation, including at most one model call. A JSON-RPC batch counts as one HTTP request. A result saves only if the session and revision still match. Ignore late responses after a wallet, chain or session change. After a timeout, reauthenticate to reconcile history before resending. The chat endpoint has no idempotency key.
 
 ### POST /v1/reset
 
@@ -322,7 +333,7 @@ Application `429` responses set `Retry-After: 60`. A daily limit can last longer
 
 - Keep credentials in the trusted wallet context. Do not log authorization headers, login proofs, wallet details or message bodies. Drop credentials and stale UI state when changing wallets or locking the client.
 - PostgreSQL keeps one active chat per address and device. Login, chat access and reset refresh the 24-hour expiry. Reading balances does not refresh it. The server sweeps expired chats and challenges about once per minute. Database backups and write-ahead logs may outlive deletion.
-- For explanations the selected model receives the question, recent history across both chains, relevant reference material and the active public address. Solana context can include up to 24 assets and protocol statistics. RPC and data providers may receive public addresses for lookups. External providers have their own retention policies. Reset clears the active server history only.
+- For explanations the selected model receives the question, recent history across both chains, relevant reference material and the active public address. The [wallet context](#context-and-knowledge) can include balances, positions, protocol statistics and suggestions. RPC and data providers may receive public addresses for lookups. External providers have their own retention policies. Reset clears the active server history only.
 
 ## DeFi reads through chat
 
@@ -373,26 +384,27 @@ Example response to `Quote 0.1 SOL to USDC` using fixture prices
   "session":"7df217dc-d131-4f34-8148-6abc3ae50000",
   "answer":"Mainnet · quote only · 0.1 SOL\nCoffer — 5.45 USDC (min 5.4)\nJupiter — 5.4 USDC (min 5.3)",
   "plan":null,
-  "action":null
+  "action":null,
+  "suggestions":[]
 }
 ```
 
 ### Transport and response limits
 
-Solana JSON-RPC defaults to `https://api.mainnet-beta.solana.com` and can be overridden with `CWALLET_RPC_URL`. Coffer uses JSON-RPC `tools/call` via `POST https://mcp.coffer.so/mcp`. Both require response ID `1`, a non-null result and no non-null error. The MCP client accepts JSON or the first SSE `data:` line, rejects `isError: true` and parses JSON from `content[0].text`. Calls use a 3-second connection and 8-second total timeout, with redirects and proxies disabled. Body caps are 2 MiB for Solana, 64 KiB each for MCP and Jupiter, 512 KiB for Kamino and 1 MiB for Vybe. A chat response has an outer 25-second deadline. Timeouts inside a source can surface as unavailable data or HTTP 502. The outer deadline returns HTTP 504.
+Solana JSON-RPC defaults to `https://api.mainnet-beta.solana.com` and can be overridden with `CWALLET_RPC_URL`. Coffer uses JSON-RPC `tools/call` via `POST https://mcp.coffer.so/mcp`. Single calls require response ID `1`, a non-null result and no non-null error. Solana refresh batches match replies by their individual IDs, independent of order. The MCP client accepts JSON or the first SSE `data:` line, rejects `isError: true` and parses JSON from `content[0].text`. Calls use a 3-second connection and 8-second total timeout, with redirects and proxies disabled. Body caps are 2 MiB for Solana, 64 KiB each for MCP and Jupiter, 512 KiB for Kamino and 1 MiB for Vybe. A chat response has an outer 25-second deadline. Timeouts inside a source can surface as unavailable data or HTTP 502. The outer deadline returns HTTP 504.
 
 ## Action selectors and Avalanche
 
-`POST /v1/chat` has four result shapes. A text response sets both optional fields to `null`. A transfer proposal sets `plan` and leaves `action` null. A wallet-only handoff sets `action` to a string and leaves `plan` null. Supported Avalanche builders populate both fields. Only render an unsigned call if a valid plan is present. Only the original request identifies the user's complete intent. The backend stores the question and answer as history, without the proposal or selector.
+`POST /v1/chat` has four result shapes. A text response sets `plan` and `action` to `null`. A transfer proposal sets `plan` and leaves `action` null. A wallet-only handoff sets `action` to a string and leaves `plan` null. Supported Avalanche builders populate both fields. Only render an unsigned call if a valid plan is present. Only the original request identifies the user's complete intent. The backend stores the question and answer as history, without the proposal, selector or suggestions.
 
 | Chain | Trigger | Returned `action` |
 | --- | --- | --- |
 | Solana | First two words `Coffer swap`, `Coffer add`, `Coffer remove`, `Coffer create` | `"coffer"` |
 | Solana | First two words `Jupiter swap` | `"jupiter"` |
-| Solana | First two words `Kamino supply`, `Kamino borrow`, `Kamino repay`, `Kamino withdraw` | `"kamino"` |
+| Solana | First two words `Kamino supply`, `Kamino borrow`, `Kamino repay`, `Kamino withdraw`, with the amountless exceptions below | `"kamino"` |
 | Avalanche | Validated Aave and Uniswap swap requests below. Wallet-only handoffs include `Uniswap LP`, `wrap`, `unwrap` and `send` | `"avalanche"` |
 
-Wallet-only prefix matches do not validate trailing arguments. Even `Coffer create` alone yields a selector. A bare Solana `Swap` uses quote parsing. A prefixed `Coffer swap` or `Jupiter swap` hands off to the client. No selector carries program instructions, a route, pool parameters, risk calculations, approvals or calldata. Preserve the request locally and ask for missing details before constructing anything.
+Wallet-only prefix matches do not validate trailing arguments. Even `Coffer create` alone yields a selector. A complete Solana `Swap` request uses quote parsing. Without an amount, `Kamino supply`, `Kamino supply SOL`, `Kamino supply USDC`, `Swap SOL to USDC`, `Swap AVAX to USDC` and `Aave supply USDC` route to the model on their respective networks for examples. The model cannot select an amount for a transaction. A prefixed `Coffer swap` or `Jupiter swap` hands off to the client. No selector carries program instructions, a route, pool parameters, risk calculations, approvals or calldata. Preserve the request locally and ask for missing details before constructing anything.
 
 Example Avalanche request
 
@@ -412,21 +424,22 @@ Response
   "session":"7df217dc-d131-4f34-8148-6abc3ae50000",
   "answer":"This operation needs the wallet's local builder. No transaction has been prepared here.",
   "plan":null,
-  "action":"avalanche"
+  "action":"avalanche",
+  "suggestions":[]
 }
 ```
 
-`chain` defaults to `solana`, which requires an absent or null `evm_address`. The exact chain value `avalanche` requires lowercase `0x` followed by 40 hexadecimal digits. This is a format check only. The server verifies neither EVM ownership nor the address checksum. Avalanche uses the same Solana-authenticated session, with `[Avalanche] ` prefixed to saved questions. Other Avalanche messages reach the model with the supplied public address and no live balances or Coffer metrics.
+`chain` defaults to `solana`, which requires an absent or null `evm_address`. The exact chain value `avalanche` requires lowercase `0x` followed by 40 hexadecimal digits. This is a format check only. The server verifies neither EVM ownership nor the address checksum. Avalanche uses the same Solana-authenticated session, with `[Avalanche] ` prefixed to saved questions. Other Avalanche questions reach the model with the supplied public address and available C-Chain data. The zero address skips the refresh and provides no balance evidence.
 
-With a nonzero public EVM address, `Balance` and `Positions` return text with the block number and null proposal fields. Each query verifies [C-Chain mainnet](https://build.avax.network/docs/rpcs/c-chain) ID 43114, obtains one block number and pins both subsequent reads to that block. The endpoint is fixed at `https://api.avax.network/ext/bc/C/rpc`, with 2,048 bytes allowed per response. Invalid addresses give 400 and failed upstream validation gives 502. No RPC method, contract address or arbitrary calldata can be supplied through the chat.
+With a nonzero public EVM address, `Balance` and `Positions` return text with the block number and null proposal fields. Each query verifies [C-Chain mainnet](https://build.avax.network/docs/rpcs/c-chain) ID 43114, obtains one block number and pins subsequent reads to that block. The endpoint defaults to `https://api.avax.network/ext/bc/C/rpc`. Individual RPC replies are limited to 2,048 bytes and the wallet refresh batch to 4,096 bytes. Invalid addresses give 400 and failed upstream validation gives 502. No RPC method, contract address or arbitrary calldata can be supplied through the chat.
 
-- `Balance` reads native AVAX and [native USDC](https://developers.circle.com/stablecoins/usdc-contract-addresses) through `eth_getBalance` and `balanceOf`. It excludes bridged USDC.e and other tokens.
+- `Balance` reads native AVAX, WAVAX when available, and [native USDC](https://developers.circle.com/stablecoins/usdc-contract-addresses) through `eth_getBalance` and `balanceOf`. It excludes bridged USDC.e and other tokens.
 - `Positions`, `Aave positions` and `Uniswap positions` all read the same two sources. [Aave V3](https://github.com/bgd-labs/aave-address-book/blob/main/src/AaveV3Avalanche.sol) supplies collateral, debt, borrowing capacity, LTV, liquidation threshold and health factor via `getUserAccountData`. The [Uniswap V3 position manager](https://developers.uniswap.org/docs/protocols/v3/deployments/v3-avalanche-deployments) supplies an NFT count only. This cannot tell whether liquidity is active, which assets are supplied, or whether NFTs are staked elsewhere.
 - The Rust implementation uses fixed JSON-RPC reads and ABI encoders. It has no Avalanche MCP integration, general signing or broadcasting endpoint, Meteora builder or general Solana DEX execution adapter.
 
 ### Avalanche transaction requests
 
-Select Avalanche, set the current `evm_address` and send `swap 0.5 AVAX to native USDC with 1% slippage`. The API returns `action` equal to `avalanche` and an unsigned `plan` with `kind` equal to `avalanche-swap`. The [playground](tools/playground/README.md) shows those exact bytes. It can sign an offline test envelope using its disposable browser key. Only the transaction hash is displayed. The demo key never funds a trade or submits a signature.
+Select Avalanche, set the current `evm_address` and send `swap 0.5 AVAX to native USDC with 1% slippage`. The equivalent Russian command is `Обменяй 0,5 AVAX на USDC с проскальзыванием 1%`. Russian swaps accept `обменяй`, `свапни` or `поменяй` and a decimal comma or point. The API returns `action` equal to `avalanche` and an unsigned `plan` with `kind` equal to `avalanche-swap`. The [playground](tools/playground/README.md) shows those exact bytes. It can sign an offline test envelope using its disposable browser key. Only the transaction hash is displayed. The demo key never funds a trade or submits a signature.
 
 | Swap plan fields | Meaning |
 | --- | --- |
@@ -453,6 +466,7 @@ Example response to `Send 0.1 SOL to 9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWB
   "session":"7df217dc-d131-4f34-8148-6abc3ae50000",
   "answer":"Review the mainnet transfer before signing.",
   "action":null,
+  "suggestions":[],
   "plan":{
     "id":"4853547b-8a15-4f06-9632-6db0d5857b9d",
     "network":"mainnet",
@@ -517,9 +531,13 @@ Ollama requires `done=true` and reads `message.content`. Anthropic requires a fi
 
 ## Context and knowledge
 
-Deterministic commands such as `Balance` bypass inference. An explanation such as `What does pool TVL mean?` sends `network`, public `address`, `assets`, `coffer`, `protocolReference` and `question`. Solana includes up to 24 assets. Substrings `coffer`, `pool`, `tvl`, `lp`, `apy`, `range`, `mint` or `fee` trigger a parallel `coffer_get_overview` lookup on Solana. Results must identify mainnet. Only nonnegative numeric metrics are retained in pools, tvlUSD and volume24hUSD. Avalanche skips the Solana SDK lookup. Failed lookups produce nulls. Avalanche sends the supplied EVM address with null assets and overview. Hosted providers receive this context and prior turns. Their retention policies apply.
+Each admitted chat request refreshes only the active network and address before dispatch. Deterministic commands bypass inference and can make additional reads for the requested operation. The refresh is isolated to that turn. A failed source supplies unknown data. Never assume a zero balance from a failed read.
 
-The binary embeds `server/knowledge/guide.txt` and `coffer.jsonl`. The guide requests concise English and treats supplied data as untrusted. The index contains 566 records from four Coffer SDK 2.2.0 IDLs. Retrieval ASCII-lowercases names and questions and replaces underscores with spaces. A name substring scores 100 plus its byte length. Other matches score one per exact name word of at least four bytes. Up to three positive matches, each capped at 1,600 bytes, are supplied as strings. This snapshot cannot establish deployed program state. Rebuild with `python3 server/knowledge/index.py /path/to/verified-sdk-package`, inspect the diff and rebuild the binary.
+- Solana uses two JSON-RPC batches to verify mainnet and read SOL, classic SPL and Token-2022. `assetCount` counts all aggregated rows. The model receives up to 24, prioritizing SOL and canonical classic USDC. Parallel requests read Coffer overview metrics, wallet position count and total USD value, plus Kamino primary-market obligation count, deposits and debt in USD where available.
+- Avalanche verifies chain ID 43114, obtains a block and batches five reads at that block. It checks AVAX, WAVAX, native USDC, Aave V3 account data and the Uniswap V3 position NFT count. This refresh skips Solana references. It does not enumerate every ERC-20 or establish active liquidity.
+- For explanations the model receives the current question, network, public address, available balances and protocol data, suggested amounts, relevant references and bounded history. The guide asks for concrete alternatives and risks, including liquidation and the cost of recursive borrowing. No automatic borrowing or looping is implemented. Hosted provider retention policies apply.
+
+The binary embeds `server/knowledge/guide.txt` and `coffer.jsonl`. The guide asks the model to match the current question’s language on every turn and treat history and wallet data as untrusted. Language-neutral input falls back to the last identifiable user language, then English. Fixed command syntax, deterministic responses and the English UI are separate from model language selection. The index contains 566 records from four Coffer SDK 2.2.0 IDLs. Retrieval ASCII-lowercases names and questions and replaces underscores with spaces. A name substring scores 100 plus its byte length. Other matches score one per exact name word of at least four bytes. Up to three positive matches, each capped at 1,600 bytes, are supplied as strings. This snapshot cannot establish deployed program state. Rebuild with `python3 server/knowledge/index.py /path/to/verified-sdk-package`, inspect the diff and rebuild the binary.
 
 ## Admission and token accounting
 
@@ -537,7 +555,7 @@ Valid counts are nonnegative integers. Settlement releases the hold, decrements 
 
 Startup applies `server/schema.sql` through `DATABASE_URL` using a pool of six connections with a four-second acquisition timeout. Compose persists PostgreSQL data in a named volume and uses a private Unix socket. `./waillet stop` preserves data. The live schema contains expiring challenges, chats, chat admissions and aggregate model usage. Admissions store a pseudonymous SHA-256 digest of the address and two timestamps. Cleanup removes the row after the latest admission has aged 60 seconds. A sweep runs at startup and then sleeps 60 seconds between passes. It deletes expired challenges and chats. Usage rows have no automatic expiry.
 
-Each Solana address and device share one history across chains. Login, session lookup and successful saves renew a 24-hour expiry. Reset or expiry replaces the session ID and clears history. Saves require the same unexpired session and revision, then advance the revision. Late or concurrent stale writes return 409. JSONB retains the last six question/answer pairs, including deterministic responses. Avalanche questions receive the prefix `[Avalanche] `. Plans and actions are omitted. Restart invalidates login tokens but preserves unexpired conversations. Reset cannot erase earlier WAL, backups or provider copies.
+Each Solana address and device share one history across chains. Login, session lookup and successful saves renew a 24-hour expiry. Reset or expiry replaces the session ID and clears history. Saves require the same unexpired session and revision, then advance the revision. Late or concurrent stale writes return 409. JSONB retains the last six question/answer pairs, including deterministic responses. Avalanche questions receive the prefix `[Avalanche] `. Plans, actions and suggestions are omitted. Restart invalidates login tokens but preserves unexpired conversations. Reset cannot erase earlier WAL, backups or provider copies.
 
 ## Chat security boundary
 
@@ -547,7 +565,7 @@ Production uses shell-free API and watcher containers. Activation inspects live 
 
 ## Private monitoring and logs
 
-`cwallet-backend --check-provider` checks profile, credentials and trusted proxy configuration offline. `cwallet-backend --health` requires HTTP 204 from `/ready`, which probes PostgreSQL within two seconds. Neither verifies hosted inference. `./waillet smoke` uses a disposable identity for one real Avalanche explanation and attempts a reset without submitting a transaction.
+`cwallet-backend --check-provider` checks profile, credentials, RPC settings and trusted proxy configuration offline. `cwallet-backend --health` requires HTTP 204 from `/ready`, which probes PostgreSQL within two seconds. Neither verifies hosted inference. `./waillet smoke` uses a disposable identity for one real Avalanche explanation and attempts a reset without submitting a transaction.
 
 The separate `GET /snapshot` listener defaults to `127.0.0.1:9090` via `WAILLET_METRICS_BIND`. Compose leaves port 9090 unpublished. Keep this unauthenticated JSON endpoint private. It returns process instance and uptime, PostgreSQL status and start time, pool use, active users and chats, token usage, request and error counters, resource samples, last error and 12 recent events. Check `db_ok` before using database counts. `model_ok` checks Ollama's installed model list and is null for hosted models. RSS and CPU may be unavailable. CPU uses successive cgroup samples, with 100% equal to one core.
 
@@ -588,7 +606,7 @@ Alerts cover outages, restarts, local model availability, exhausted capacity and
 
 The 18 December 2026 production check used disposable identities. Read-only Solana balances, an English Coffer explanation via Venice, exact USDC pool discovery, rejection of an unknown ticker, Coffer and Kamino position queries, both SOL/USDC quote sources and reset returned the expected shapes. The position probes used an empty wallet. The extra indexed portfolio source was unavailable. The API handed a Coffer add request back to the wallet. No mainnet spend was signed or broadcast.
 
-The default production configuration does not provision Vybe or a dedicated Solana RPC. The native process supports those settings. Adding them to the production runtime requires a reviewed configuration change. To operate a public service, monitor provider quotas, external errors, key usage and host reachability. Current process and IP limits cannot guarantee abuse prevention across users, devices or replicas.
+Production supports private GetBlock endpoints for Solana and Avalanche. The optional Vybe integration remains outside the production profile. To operate a public service, monitor provider quotas, external errors, key usage and host reachability. Current process and IP limits cannot guarantee abuse prevention across users, devices or replicas.
 
 ### Local Docker
 
@@ -615,6 +633,8 @@ VENICE_MODEL=deepseek-v4-1-flash-1214
 # VENICE_MODEL=grok-4-3
 WAILLET_DAILY_TOKEN_LIMIT=5000000
 ```
+
+The [host configuration](deploy/README.md#configuration-and-rotation) accepts `CWALLET_RPC_URL` for Solana and `CWALLET_AVALANCHE_RPC_URL` for Avalanche. The API receives each URL through a separate read-only file and falls back to the public endpoint only when the setting is omitted. `CWALLET_ETHEREUM_RPC_URL` stays on the host. Ethereum is not a supported chat network.
 
 Leave one active provider and one model per configured provider. Apply the change as root with the following commands. The alternative model uses the same Venice key and requires no personal chatbot, routines, browser cookies or OAuth session. For billing estimates see [inference rates](deploy/INFERENCE.md).
 

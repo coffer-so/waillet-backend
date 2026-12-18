@@ -27,6 +27,7 @@ async function page({signer = true, valid = true} = {}) {
   const get = key => elements.get(key);
   elements.set("form",tag("form"));
   get("#chain").value = "solana";
+  get("#thread").querySelectorAll = () => get("#thread").children;
   const prompts = Array.from({length:3}, () => tag("button"));
   const document = {querySelector:get, querySelectorAll:()=>prompts, createElement:tag};
   const calls = [], signed = [], checked = [];
@@ -40,6 +41,7 @@ async function page({signer = true, valid = true} = {}) {
   const fetch = async (path, opts) => {
     calls.push([path,JSON.parse(opts.body)]);
     if (path === "/connect") return Response.json({id:"test",address:"fixture"});
+    if (path === "/reset") return Response.json({});
     assert.equal(path, "/chat");
     return Response.json(reply);
   };
@@ -52,9 +54,9 @@ async function page({signer = true, valid = true} = {}) {
   assert.match(prompts[2].textContent,/Coffer/);
   chain.value = "avalanche";
   chain.onchange();
-  assert.equal(prompts[2].textContent, sample);
-  const send = async (plan, message = sample) => {
-    reply = {answer:"Review.", action:"avalanche", plan};
+  assert.equal(prompts[2].textContent, "Demo · " + sample);
+  const send = async (plan, message = sample, suggestions) => {
+    reply = {answer:"Review.", action:suggestions ? null : "avalanche", plan, suggestions};
     get("#message").value = message;
     get("form").onsubmit({preventDefault(){}});
     await flush();
@@ -63,6 +65,7 @@ async function page({signer = true, valid = true} = {}) {
   const walk = node => [node, ...node.children.flatMap(walk)];
   const all = () => walk(articles().at(-1));
   return {get, window, send, calls, signed, checked, tick:()=>tick?.(),
+    choices:()=>all().filter(node=>node.className==="suggestion"),
     button:()=>all().find(node=>node.name==="button"),
     raw:()=>all().find(node=>node.name==="pre")?.textContent,
     text:()=>all().map(node=>node.textContent).join(" ")};
@@ -122,4 +125,69 @@ test("no transaction for an action alone, no Sign on Aave and no stale signing a
   ui.get("#chain").value = "solana";
   ui.get("#chain").onchange();
   assert.ok(ui.button().disabled);
+});
+
+test("only explicit balance and demo suggestions prefill the editable composer", async () => {
+  const ui = await page();
+  const suggestions = [
+    {command:"Swap 0.123456789012345678 AVAX to native USDC with 1% slippage",demo:false},
+    {command:"Aave supply 0.2 USDC",demo:true}
+  ];
+  await ui.send(null,"Balance",suggestions);
+  assert.equal(ui.choices().length,2);
+  assert.match(ui.text(),/From your balance/);
+  assert.match(ui.text(),/Demo/);
+  const input = ui.get("#message");
+  assert.equal(input.value,"");
+  for (const [i, button] of ui.choices().entries()) {
+    assert.equal(button.type,"button");
+    button.onclick();
+    assert.equal(input.value,suggestions[i].command);
+    assert.equal(input.readOnly,false);
+    input.value = "edited draft";
+    input.oninput();
+  }
+  assert.deepEqual(ui.calls.map(call=>call[0]),["/connect","/chat"]);
+  assert.deepEqual(ui.signed,[]);
+  assert.deepEqual(ui.checked,[]);
+});
+
+test("old suggestions cannot prefill after a new turn, address, chain or chat reset", async () => {
+  for (const change of ["turn","address","chain","reset"]) {
+    const ui = await page();
+    await ui.send(null,"Balance",[{command:"Aave supply 0.2 WAVAX",demo:false}]);
+    const old = ui.choices()[0];
+    old.onclick();
+    if (change === "turn") await ui.send(null,"Positions");
+    if (change === "address") {
+      ui.get("#evm").value = to;
+      ui.get("#evm").oninput();
+    }
+    if (change === "chain") {
+      ui.get("#chain").value = "solana";
+      ui.get("#chain").onchange();
+    }
+    if (change === "reset") await ui.get("#reset").onclick();
+    assert.ok(old.disabled,change);
+    old.onclick();
+    assert.equal(ui.get("#message").value,"",change);
+  }
+});
+
+test("late, malformed and cross-chain suggestions are ignored", async () => {
+  const ui = await page();
+  const option = {command:"Aave supply 0.2 USDC",demo:true};
+  const pending = ui.send(null,"Balance",[option]);
+  ui.get("#evm").oninput();
+  await pending;
+  assert.equal(ui.choices().length,0);
+  ui.get("#chain").value = "solana";
+  ui.get("#chain").onchange();
+  for (const options of [null,undefined,{},[option,null,{command:"Quote 0.1 SOL to USDC",demo:"true"}]]) {
+    await ui.send(null,"Balance",options);
+    assert.equal(ui.choices().length,0);
+  }
+  await ui.send(null,"Balance",[{command:"Quote 0.1 SOL to USDC",demo:false}]);
+  ui.choices()[0].onclick();
+  assert.equal(ui.get("#message").value,"Quote 0.1 SOL to USDC");
 });

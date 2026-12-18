@@ -1,5 +1,34 @@
 "use strict";
 (() => {
+// Share the exact same command allowlist with the local Node proxy.
+function safeSuggestions(items, network) {
+  if (!Array.isArray(items) || !["solana", "avalanche"].includes(network)) return [];
+  const avalanche = network === "avalanche";
+  const accepted = [];
+  for (const item of items.slice(0, 3)) {
+    const {command, demo} = item ?? {};
+    if (typeof command !== "string" || command.length > 96 || typeof demo !== "boolean") continue;
+    const match = avalanche
+      ? /^Swap ([\d.]+) (W?AVAX) to native USDC with 1% slippage$/.exec(command)
+        ?? /^Aave supply ([\d.]+) (WAVAX|USDC)$/.exec(command)
+      : /^Quote ([\d.]+) (SOL|USDC) to (SOL|USDC)$/.exec(command)
+        ?? /^Kamino supply ([\d.]+) (SOL|USDC)$/.exec(command);
+    if (!match || match[2] === match[3] || !/^(?:0|[1-9]\d{0,38})(?:\.\d{1,18})?$/.test(match[1])) continue;
+    const decimals = match[2] === "USDC" ? 6 : match[2] === "SOL" ? 9 : 18;
+    const [whole, fraction = ""] = match[1].split(".");
+    if (fraction.length > decimals) continue;
+    const raw = BigInt(whole + fraction.padEnd(decimals, "0"));
+    if (raw === 0n || raw >= (avalanche ? 1n << 128n : 1n << 64n)) continue;
+    if (!accepted.some(previous => previous.command === command)) accepted.push({command, demo});
+  }
+  return accepted;
+}
+
+if (typeof window === "undefined") {
+  module.exports = safeSuggestions;
+  return;
+}
+
 const $ = selector => document.querySelector(selector);
 const form = $("form"), message = $("#message"), thread = $("#thread"), chain = $("#chain");
 const evm = $("#evm"), notice = $("#notice"), statusLine = $("#status");
@@ -10,6 +39,8 @@ const demoAddress = demo?.address || "0x" + Array.from(crypto.getRandomValues(ne
   byte => byte.toString(16).padStart(2, "0")).join("");
 let id, busy = false, remaining = 0;
 let retireQuote = null;
+let suggestions = [];
+let prefilled = null;
 
 function controls() {
   const disabled = !id || busy || remaining > 0;
@@ -87,6 +118,34 @@ function element(tag, text, className = "") {
   node.textContent = text;
   node.className = className;
   return node;
+}
+
+function retireSuggestions() {
+  for (const button of suggestions) button.disabled = true;
+  suggestions = [];
+  if (message.value === prefilled) message.value = "";
+  prefilled = null;
+  controls();
+}
+
+function showSuggestions(article, items, request, turn) {
+  const current = () => turn === suggestions && id && chain.value === request.chain &&
+    (request.chain !== "avalanche" || evm.value.trim() === request.evm_address);
+  if (!current()) return;
+  for (const {command, demo} of safeSuggestions(items, request.chain)) {
+    const button = element("button", "", "suggestion");
+    button.type = "button";
+    button.append(element("span", demo ? "Demo" : "From your balance", demo ? "example" : "balance"),
+      element("span", command));
+    button.onclick = () => {
+      if (!current() || busy || button.disabled) return;
+      prefilled = message.value = command;
+      message.focus();
+      controls();
+    };
+    turn.push(button);
+    article.append(button);
+  }
 }
 
 function rawPlan(article, plan) {
@@ -227,6 +286,7 @@ function showPlan(article, plan, request) {
 }
 
 evm.oninput = () => {
+  retireSuggestions();
   retireQuote?.("Address changed. Request a fresh quote.");
   $("#addressHint").textContent = !evm.value.trim() || isDemo(evm.value.trim())
     ? "Disposable demo address. Never fund it. Enter another public address to inspect it."
@@ -237,7 +297,7 @@ chain.onchange = () => {
   const avalanche = chain.value === "avalanche";
   evm.hidden = $("#addressHint").hidden = !avalanche;
   if (avalanche && !evm.value.trim()) evm.value = demoAddress;
-  prompts[2].textContent = avalanche ? swapExample : "What is a Coffer pool?";
+  prompts[2].textContent = avalanche ? "Demo · " + swapExample : "What is a Coffer pool?";
   evm.oninput();
 };
 chain.onchange();
@@ -250,7 +310,7 @@ message.onkeydown = event => {
 };
 for (const prompt of prompts) {
   prompt.onclick = () => {
-    message.value = prompt.textContent;
+    prefilled = message.value = prompt === prompts[2] && chain.value === "avalanche" ? swapExample : prompt.textContent;
     message.focus();
     controls();
   };
@@ -269,11 +329,13 @@ form.onsubmit = event => {
     }
   }
   run(async () => {
+    retireSuggestions();
+    const turn = suggestions;
     $("#intro").hidden = true;
     const question = bubble(data.message, true);
     message.value = "";
     try {
-      const {answer, plan, action} = await post("/chat", data);
+      const {answer, plan, action, suggestions: choices} = await post("/chat", data);
       const article = bubble(answer);
       if (plan && typeof plan === "object" && !Array.isArray(plan)) {
         showPlan(article, plan, data);
@@ -283,6 +345,7 @@ form.onsubmit = event => {
           : "No unsigned transaction was returned.";
         article.append(element("p", help, "hint"));
       }
+      showSuggestions(article, choices, data, turn);
       thread.scrollTop = thread.scrollHeight;
     } catch (error) {
       question.remove();
@@ -294,6 +357,7 @@ form.onsubmit = event => {
 };
 
 $("#reset").onclick = () => run(async () => {
+  retireSuggestions();
   retireQuote?.("Chat reset.");
   await post("/reset");
   thread.querySelectorAll("article").forEach(article => article.remove());

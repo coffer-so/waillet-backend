@@ -6,7 +6,7 @@ This file records the design, source checks and release criteria. The README tra
 
 ## 1. Product and custody
 
-- A small Manifest V3 popup and an optional full extension page. Native TypeScript, HTML and CSS. Follow with SwiftUI and the same visual tokens, action labels, transaction summaries and signed-message test vectors on iOS. English throughout, including replies to questions written in other languages.
+- A small Manifest V3 popup and an optional full extension page. Native TypeScript, HTML and CSS. Follow with SwiftUI and the same visual tokens, action labels, transaction summaries and signed-message test vectors on iOS. Keep the interface in English. Match chat replies to the language of each current question.
 - Create or restore multiple independent wallets on the device. Each wallet has its own recovery phrase or explicitly selected derivation path. Show the derived address. No CWallet account, external wallet connection or user-supplied AI credentials.
 - Show confirmed SOL, SPL and Token-2022 balances and a compact chat. Show the newest three messages, a persistent composer, New chat and an unmistakable Mainnet indicator. Historical chats cannot be selected. A failed data source must appear as unavailable, never as a zero balance.
 - The server can read public data, reason, quote and construct unsigned actions. The wallet verifies the action, presents a local preview, then a single explicit **Sign** in the unlocked wallet signs the reviewed bytes. Only the device sends the signed transaction to Solana RPC. No automatic approvals. Lock after 60 seconds of inactivity. Discard keys and approvals earlier on popup destruction, change of account or loss of the trusted context.
