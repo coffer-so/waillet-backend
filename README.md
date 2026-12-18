@@ -4,6 +4,8 @@ Standalone Rust service for the Waillet Chrome extension. It has its own process
 
 Production at **`https://waillet-be.coffer.so`** uses Venice with `deepseek-v4-1-flash-1214`. See [server setup and deployment](deploy/README.md) and [Venice costs and limits](deploy/INFERENCE.md).
 
+**[Full backend specification and runnable client](SPEC.md)** · [HTTP contract](SPEC.md#http-contract) · [Action selectors](SPEC.md#action-selectors-and-avalanche) · [Transfer plans](SPEC.md#unsigned-solana-transfer-plans) · [Errors](SPEC.md#errors-and-recovery)
+
 ## Quick start on macOS
 
 Use Docker Desktop with Compose 2.24 or newer. For hosted inference, configure [OpenRouter or Venice](#cloud-credentials) before the first launch. For on-device inference, install [Ollama](https://ollama.com/download/mac). No native Rust, PostgreSQL, wallet extension or blockchain funds are needed to run the Docker stack.
@@ -152,7 +154,7 @@ The table lists native credential names. Native OpenRouter and Venice launches a
 | gemini | GEMINI_API_KEY | Google compatibility endpoint |
 | compatible | CWALLET_PROVIDER_KEY and a complete HTTPS endpoint field | OpenAI-compatible Chat Completions |
 
-Each provider receives the current prompt, bounded recent context, relevant knowledge snippets and applicable public wallet data. Provider-side retention policies apply. No external thread IDs are used. Provider contracts and API support differ. Ollama and OpenRouter were exercised end to end. Venice and the other cloud adapters were exercised with fixtures. Optional VYBE_API_KEY enables indexed positions. CWALLET_RPC_URL selects the backend's trusted mainnet endpoint.
+Each provider receives the current prompt, bounded recent context, relevant knowledge snippets and applicable public wallet data. Provider-side retention policies apply. No external thread IDs are used. Provider contracts and API support differ. Ollama, OpenRouter and Venice were exercised end to end. The other cloud adapters were exercised with fixtures. Optional VYBE_API_KEY enables indexed positions. CWALLET_RPC_URL selects the backend's trusted mainnet endpoint.
 
 ## API
 
@@ -179,7 +181,7 @@ Errors include 400 invalid input, 401 authentication required, 409 replaced chat
 
 - Balance, Positions, Kamino positions [market], Pools &lt;exact symbol or mint&gt;, Quote 0.1 SOL to USDC. Coffer MCP provides positions, discovery, metrics and quotes. Jupiter supplies a second quote. Kamino defaults to the primary market. Other DEX coverage depends on the configured indexer. A partial response identifies unavailable sources.
 - Send 0.1 SOL to &lt;address&gt; or Send 1 &lt;mint&gt; to &lt;address&gt; creates an unsigned transfer proposal. SPL requires existing associated accounts. Token-2022 balances are read-only for ordinary transfers. The server cannot sign or broadcast.
-- Protocol requests return a typed action selector. The separate wallet reconstructs the operation from the original command, checks the allowlisted route and accounts, simulates and displays the actual bytes for local approval. Supported families include Coffer swap, add, remove and create, Jupiter swap, Kamino supply, borrow, repay and withdraw, plus Avalanche Aave and Uniswap commands. No arbitrary model-generated transaction, arbitrary external tool, or EVM signing request is accepted here.
+- Protocol requests return a typed action selector. The separate wallet must reconstruct the operation from the original command, check the allowlisted route and accounts, simulate and display the actual bytes for local approval. Supported families include Coffer swap, add, remove and create, Jupiter swap, Kamino supply, borrow, repay and withdraw, plus Avalanche Aave and Uniswap commands. No arbitrary model-generated transaction, arbitrary external tool, or EVM signing request is accepted here.
 - The knowledge snapshot includes 566 records from four Coffer IDLs in @coffer_so/sdk 2.2.0. Rebuild with `python3 server/knowledge/index.py /path/to/verified-sdk-package`. Check the package version and integrity first. Inspect the diff, update notices and rerun tests before a deployment. Retrieval uses deterministic name and term matching. The snapshot does not verify deployed bytecode.
 
 ## Verification

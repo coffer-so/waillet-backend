@@ -82,6 +82,7 @@ server {
         proxy_pass http://127.0.0.1:8787;
     }
     location = /_waillet/deploy {
+        access_log /var/log/nginx/waillet-cd.log waillet;
         limit_except POST { deny all; }
         limit_req zone=waillet_release burst=2 nodelay;
         client_max_body_size 48m;

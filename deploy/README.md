@@ -1,6 +1,6 @@
 # Production operations
 
-Use a dedicated x86-64 Ubuntu host with Docker Engine, Compose v2.40 or newer, Nginx, Certbot, UFW, Python 3, PyJWT, cryptography, Gunicorn and sudo. The release host needs no GitHub token, Git checkout or Rust compiler. See [the wallet guide](../README.md) for local launch and [inference rates](INFERENCE.md) for model selection.
+Use a dedicated x86-64 Ubuntu 26.04 host with Docker Engine, Compose v2.40 or newer, Nginx, Certbot, UFW, Python 3, PyJWT, cryptography, Gunicorn 25.1+ and sudo. The release host needs no GitHub token, Git checkout or Rust compiler. See [the wallet guide](../README.md) for local launch and [inference rates](INFERENCE.md) for model selection.
 
 ## First install
 
@@ -56,7 +56,8 @@ curl -fsS -o /dev/null -w '%{http_code}\n' https://waillet-be.coffer.so/ready
 docker exec waillet-api-1 waillet-smoke
 docker exec waillet-telegram-1 telegram --health
 docker logs --tail 40 waillet-api-1
-journalctl -u waillet-cd -t waillet-release --since today
+journalctl -u waillet-cd --since today
+tail -20 /var/log/nginx/waillet-cd.log
 journalctl -t waillet-release --since today
 python3 -c 'import json; d=json.load(open("/var/lib/waillet/current.json")); print(d["sha"], d["github"])'
 ~~~

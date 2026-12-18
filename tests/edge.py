@@ -150,7 +150,8 @@ class TestOrigin(unittest.TestCase):
                 nginx.wait(timeout=5)
                 backend.shutdown()
                 thread.join(timeout=3)
-            self.assertNotIn("sensitive-example", (root / "logs/waillet.log").read_text())
+            for log in ("waillet.log", "waillet-cd.log"):
+                self.assertNotIn("sensitive-example", (root / "logs" / log).read_text())
 
     def test_origin_routes_and_payload_limits(self):
         with self.origin() as (request, backend):
