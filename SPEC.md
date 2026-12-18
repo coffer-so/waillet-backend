@@ -106,6 +106,7 @@ Use `https://waillet-be.coffer.so` in production or `http://127.0.0.1:8787` for 
 | --- | --- | --- | --- |
 | `GET /health` | None | None | `204`, empty |
 | `GET /ready` | None | None | `204`, empty |
+| `GET /v1/prices` | None | None | Fixed SOL, USDC and AVAX USD prices with nullable change24h. Unknown assets are omitted. No wallet address or mint list is accepted. |
 | `POST /v1/coffer/faq` | None | One question | `200`, answer only |
 | `POST /v1/challenge` | None | Address and device | `200`, nonce |
 | `POST /v1/login` | None | Signed challenge | `200`, token, session and history |

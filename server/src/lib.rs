@@ -14,16 +14,21 @@ mod faq_knowledge;
 mod faq_limit;
 mod guard;
 mod legacy_chrome;
+mod lending_rates;
 mod market_facts;
+mod market_prices;
 mod model;
 pub mod monitor;
 mod observations;
+mod pool_rank;
 mod portfolio;
 mod prices;
+mod public_compute;
 mod reference;
 mod rpc_config;
 mod session;
 mod stakes;
+mod swap_intent;
 mod upstream;
 mod usage;
 mod welcome;
@@ -275,6 +280,7 @@ fn routes(s: App) -> Router {
         .route("/v1/challenge", post(challenge))
         .route("/v1/login", post(login))
         .route("/v1/wallet", get(wallet))
+        .route("/v1/prices", get(market_prices::public))
         .route("/v1/chat", post(chat))
         .route("/v1/coffer/faq", faq::endpoint(s.clone()))
         .route("/v1/reset", post(reset))

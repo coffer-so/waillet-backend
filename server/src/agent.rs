@@ -346,6 +346,25 @@ impl Services {
         let words: Vec<_> = text.split_whitespace().collect();
         let verb = words.first().ok_or(Failure::Invalid)?.to_ascii_lowercase();
         let second = words.get(1).unwrap_or(&"").to_ascii_lowercase();
+        if let Some(answer) = crate::lending_rates::answer(self, text, evm.is_some()).await {
+            return Ok((answer, None, None));
+        }
+        if let Some(answer) = crate::pool_rank::answer(self, text).await {
+            return Ok((answer, None, None));
+        }
+        if evm.is_none() {
+            if crate::swap_intent::coffer_swap(text) {
+                let answer = if text.is_ascii() {
+                    "Review the Coffer swap in your wallet."
+                } else {
+                    "Проверьте обмен Coffer в кошельке."
+                };
+                return Ok((answer.into(), None, Some("coffer")));
+            }
+            if let Some(answer) = crate::public_compute::answer(self, text).await {
+                return Ok((answer, None, None));
+            }
+        }
         if let Some(evm) = evm {
             let cmd = text.trim_end_matches(['?', '.', '!']).to_ascii_lowercase();
             let balance = matches!(
@@ -428,9 +447,6 @@ impl Services {
                 | "swap usdc to sol"
                 | "quote sol to usdc"
                 | "quote usdc to sol"
-                | "kamino supply"
-                | "kamino supply usdc"
-                | "kamino supply sol"
         ) {
             return Ok((self.explain(text, history, fresh).await?, None, None));
         }
@@ -499,14 +515,14 @@ impl Services {
             }
             "jupiter" if second == "swap" => {
                 return Ok((
-                    "Review the Jupiter route and minimum output.".into(),
+                    "Review the route and minimum output in Jupiter.".into(),
                     None,
                     Some("jupiter"),
                 ))
             }
             "kamino" if matches!(second.as_str(), "supply" | "borrow" | "repay" | "withdraw") => {
                 return Ok((
-                    "Review the Kamino market, amount and liquidation risk.".into(),
+                    "Choose the market and review risk in Kamino. Nothing has been signed.".into(),
                     None,
                     Some("kamino"),
                 ))

@@ -30,7 +30,7 @@ class Contract(unittest.TestCase):
         faq = (ROOT / "server/src/faq.rs").read_text()
         self.assertRegex(faq, r"post\(ask\)\s*\.options\(")
         documented = set(re.findall(r"^\| `(GET|POST) (/\S+?)` \|", DOC, re.M))
-        self.assertEqual(len(routes), 8)
+        self.assertEqual(len(routes), 9)
         self.assertEqual(routes, documented)
         self.assertTrue(all(isinstance(item, dict) for item in EXAMPLES))
         self.assertGreaterEqual(len(EXAMPLES), 17)

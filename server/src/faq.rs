@@ -144,6 +144,9 @@ async fn answer(s: &App, ip: std::net::IpAddr, input: &str) -> Reply {
     }
     s.store.admit_faq(ip).await?;
     let services = &s.services;
+    if let Some(answer) = crate::pool_rank::answer(services, question).await {
+        return Ok(Json(json!({"answer":brief(&answer)?})));
+    }
     let (stats, tokens, metrics) = tokio::join!(
         public_read(services, "coffer_get_overview", json!({})),
         public_read(services, "coffer_search_tokens", json!({"limit":100})),

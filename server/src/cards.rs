@@ -40,6 +40,9 @@ fn builder(family: &str, operation: &str) -> Value {
 }
 
 fn handoff(family: &str, text: &str) -> Option<Value> {
+    if family == "coffer" && crate::swap_intent::coffer_swap(text) {
+        return Some(builder("coffer", "swap"));
+    }
     if family == "avalanche" {
         let op = crate::avalanche::wallet_operation(text)?;
         return Some(builder(if op == "send" { "send" } else { family }, op));

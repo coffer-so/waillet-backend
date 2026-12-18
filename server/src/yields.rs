@@ -97,6 +97,7 @@ struct Row<'a> {
     frozen: bool,
 }
 
+#[derive(Clone)]
 struct Pool {
     evm: bool,
     protocol: &'static str,
@@ -198,7 +199,15 @@ struct Feed<'a> {
     data: Vec<Pool>,
 }
 
+#[cfg(test)]
 fn select(body: &str) -> Option<Vec<Pool>> {
+    rank(body).map(|(picks, _)| picks)
+}
+
+/// Top picks per chain and category, plus the best validated lending market
+/// per (protocol, token). Protocol filters apply to the second list before
+/// any ranking cut, so a protocol question never borrows another's top row.
+fn rank(body: &str) -> Option<(Vec<Pool>, Vec<Pool>)> {
     let mut feed: Feed = serde_json::from_str(body).ok()?;
     if feed.status != "success" || feed.data.is_empty() {
         return None;
@@ -210,7 +219,15 @@ fn select(body: &str) -> Option<Vec<Pool>> {
             .then(a.id.cmp(&b.id))
     });
     let mut picks = Vec::<Pool>::with_capacity(8);
+    let mut lending = Vec::<Pool>::new();
     for p in feed.data {
+        if p.category == "lending"
+            && !lending
+                .iter()
+                .any(|q| q.protocol == p.protocol && q.tokens == p.tokens)
+        {
+            lending.push(p.clone());
+        }
         let mut group = picks
             .iter()
             .filter(|q| q.evm == p.evm && q.category == p.category);
@@ -221,13 +238,14 @@ fn select(body: &str) -> Option<Vec<Pool>> {
             picks.push(p);
         }
     }
-    Some(picks)
+    Some((picks, lending))
 }
 
 struct Snapshot {
     fetched: Instant,
     as_of: Option<u64>,
     picks: Vec<Pool>,
+    lending: Vec<Pool>,
 }
 
 impl Snapshot {
@@ -256,24 +274,30 @@ impl Snapshot {
             fetched: Instant::now(),
             as_of: None,
             picks: Vec::new(),
+            lending: Vec::new(),
         }
     }
 }
 
 type Cache = Mutex<Option<Snapshot>>;
 
+#[cfg(test)]
 async fn cached(cache: &Cache, s: &Services, evm: bool, rows: &[Value]) -> Value {
+    with_snapshot(cache, s, |snap| snap.render(evm, rows)).await
+}
+
+async fn with_snapshot<R>(cache: &Cache, s: &Services, view: impl Fn(&Snapshot) -> R) -> R {
     let deadline = Instant::now() + DEADLINE;
     let Ok(mut guard) = timeout_at(deadline, cache.lock()).await else {
-        return Snapshot::unavailable().render(evm, rows);
+        return view(&Snapshot::unavailable());
     };
     if let Some(snapshot) = guard.as_ref().filter(|snap| snap.fetched.elapsed() < TTL) {
-        return snapshot.render(evm, rows);
+        return view(snapshot);
     }
     // Hold one async lock through refresh. Concurrent opens share this read.
     let load = async {
         let body = read(s.http.get(&s.yields_url), MAX_BODY).await?;
-        let picks = tokio::task::spawn_blocking(move || select(&body))
+        let (picks, lending) = tokio::task::spawn_blocking(move || rank(&body))
             .await
             .ok()
             .flatten()
@@ -286,30 +310,60 @@ async fn cached(cache: &Cache, s: &Services, evm: bool, rows: &[Value]) -> Value
             fetched: Instant::now(),
             as_of: Some(as_of),
             picks,
+            lending,
         })
     };
     let snapshot = match timeout_at(deadline, load).await {
         Ok(Ok(snapshot)) => snapshot,
         // A caller's exhausted budget is not a provider failure.
-        Ok(Err(Failure::Busy)) => return Snapshot::unavailable().render(evm, rows),
+        Ok(Err(Failure::Busy)) => return view(&Snapshot::unavailable()),
         _ => Snapshot::unavailable(),
     };
-    let rendered = snapshot.render(evm, rows);
+    let rendered = view(&snapshot);
     *guard = Some(snapshot);
     rendered
 }
 
-pub(crate) async fn shortlist(s: &Services, evm: bool, rows: &[Value]) -> Value {
-    #[cfg(not(test))]
-    static PUBLIC: Cache = Mutex::const_new(None);
+#[cfg(not(test))]
+static PUBLIC: Cache = Mutex::const_new(None);
+
+async fn public<R>(s: &Services, view: impl Fn(&Snapshot) -> R) -> R {
     #[cfg(not(test))]
     let cache = &PUBLIC;
     #[cfg(test)]
     let cache = &Mutex::new(None);
     if cfg!(test) && s.yields_url == "https://yields.llama.fi/pools" {
-        return Snapshot::unavailable().render(evm, rows);
+        return view(&Snapshot::unavailable());
     }
-    cached(cache, s, evm, rows).await
+    with_snapshot(cache, s, view).await
+}
+
+pub(crate) async fn shortlist(s: &Services, evm: bool, rows: &[Value]) -> Value {
+    public(s, |snap| snap.render(evm, rows)).await
+}
+
+impl Snapshot {
+    fn lending_view(&self, protocols: &[&str], symbol: Option<&str>) -> Value {
+        let items: Vec<_> = self
+            .lending
+            .iter()
+            .filter(|p| protocols.contains(&p.protocol))
+            .filter(|p| symbol.is_none_or(|t| p.tokens[0].symbol.eq_ignore_ascii_case(t)))
+            .take(3)
+            .map(|p| {
+                json!({"protocol":p.protocol,"symbol":p.tokens[0].symbol,"apyPct":p.apy,
+                       "tvlUsd":p.tvl,"pool":p.id})
+            })
+            .collect();
+        json!({"type":"lending","source":"defillama","asOf":self.as_of,"items":items})
+    }
+}
+
+/// Up to three validated lending markets from the shared cached feed, already
+/// restricted to `protocols` (display names, e.g. "Kamino Lend") and an
+/// optional token symbol before ranking.
+pub(crate) async fn lending(s: &Services, protocols: &[&str], symbol: Option<&str>) -> Value {
+    public(s, |snap| snap.lending_view(protocols, symbol)).await
 }
 
 #[cfg(test)]
@@ -354,6 +408,38 @@ mod tests {
             row(8,3.0,"aave-v3","USDC",&[avalanche::USDC]),
             row(9,8.0,"uniswap-v3","WAVAX-USDC",&[avalanche::send::WAVAX,avalanche::USDC])
         ]})
+    }
+
+    #[test]
+    fn lending_filters_protocol_and_token_before_ranking() {
+        let (_, lending) = rank(&fixture().to_string()).unwrap();
+        let snap = Snapshot {
+            fetched: Instant::now(),
+            as_of: Some(7),
+            picks: Vec::new(),
+            lending,
+        };
+        let ids = |v: Value| {
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["pool"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let id = |n: u128| Uuid::from_u128(n).to_string();
+        assert_eq!(
+            ids(snap.lending_view(&["Kamino Lend"], None)),
+            [id(2), id(4)]
+        );
+        assert_eq!(ids(snap.lending_view(&["Jupiter Lend"], None)), [id(3)]);
+        assert_eq!(
+            ids(snap.lending_view(&["Kamino Lend"], Some("usdt"))),
+            Vec::<String>::new()
+        );
+        assert_eq!(ids(snap.lending_view(&["Aave V3"], Some("USDC"))), [id(8)]);
+        assert_eq!(snap.lending_view(&["Raydium"], None)["items"], json!([]));
+        assert!(Snapshot::unavailable().lending_view(&["Aave V3"], None)["asOf"].is_null());
     }
 
     #[test]
@@ -439,6 +525,7 @@ mod tests {
             as_of: Some(50),
             fetched: Instant::now(),
             picks: select(&fixture().to_string()).unwrap(),
+            lending: Vec::new(),
         };
         let mut balances = vec![wallet(agent::USDC, 6), wallet(WSOL, 9)];
         let view = snapshot.render(false, &balances);
